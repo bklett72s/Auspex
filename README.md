@@ -6,7 +6,57 @@ listing every file with its size, type, extension and SHA-256 hash. Archives ins
 too, however deeply they are nested (up to a configurable limit). Files are identified by their magic bytes,
 and those that don't match their extension are flagged, to help vet files before and after a transfer.
 
+## Install
+Needs Rust 1.88 or later ([rustup.rs](https://rustup.rs)) and Python 3.10 to 3.14, which reads the signature
+file.
+
+### Ubuntu/WSL
+1. Install the system packages. The last two are only for the window and its file pickers.
+
+       sudo apt install build-essential git python3-dev libxkbcommon-x11-0 zenity
+
+2. Download and build.
+
+       git clone https://github.com/bklett72s/directory_interrogator.git
+       cd directory_interrogator
+       cargo build --release
+
+3. Run it. This opens the window; see [Use](#use) for the command line.
+
+       ./target/release/directory_interrogator
+
+### Windows (PowerShell)
+1. Install [Python](https://www.python.org/downloads/windows/) (3.14 at the latest), [Git](https://git-scm.com/download/win) and
+   Rust, including the Visual Studio C++ build tools that the Rust installer offers.
+2. Download and build.
+
+       git clone https://github.com/bklett72s/directory_interrogator.git
+       cd directory_interrogator
+       cargo build --release
+
+3. Run it.
+
+       .\target\release\directory_interrogator.exe
+
+If Python is not found, or the program stops with "No module named 'encodings'", point it at your Python folder
+before building and running. `py -0p` lists where Python is installed.
+
+    $py = "C:\path\to\python-folder"
+    $env:PYO3_PYTHON = "$py\python.exe"; $env:PYTHONHOME = $py; $env:PATH = "$py;$env:PATH"
+
+### Deploy to another computer
+Copy the built program from `target/release`; the signatures are built into it, so it needs no other files from
+this project. The other computer needs:
+- the same operating system and processor type, and on Linux the same or a newer release
+- the same Python version as the build, such as 3.10 (on Ubuntu, `libpython3.10`)
+- on Linux, `libxkbcommon-x11-0` and `zenity` if the window will be used
+
+Rust is not needed there. Where versions differ, build on that computer instead.
+
 ## Use
+The commands below build the program first if needed. With a built copy, replace `cargo run --release --` with
+the path to the program.
+
 ### Window
 Run without arguments:
 
@@ -65,14 +115,3 @@ In the older Office formats (DOC, XLS, PPT):
 - a file inserted as an OLE package keeps its wrapper, so its hash differs from the original's
 
 Archives are recognised by content, not file name. Symbolic links are listed but not followed.
-
-## Building
-Needs Rust 1.88 or later and Python 3 with its development files, which read the signature file.
-
-- **Ubuntu/WSL:** `sudo apt install python3-dev libxkbcommon-x11-0 zenity`
-  (the last two are for the window and its file pickers)
-- **Windows (PowerShell):** if Python is not found, or the program stops with "No module named 'encodings'",
-  point it at your Python folder before building and running:
-
-      $py = "C:\path\to\python-folder"
-      $env:PYO3_PYTHON = "$py\python.exe"; $env:PYTHONHOME = $py; $env:PATH = "$py;$env:PATH"
