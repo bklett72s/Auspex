@@ -29,6 +29,7 @@ file.
 
 If the command is not found, open a new terminal. `make` on its own lists the other commands, such as
 `make check` and `make uninstall`.
+`make check` also lints and type-checks the Python script if `ruff` and `mypy` are installed.
 
 ### Windows (PowerShell)
 1. Install [Python](https://www.python.org/downloads/windows/) (3.14 at the latest), [Git](https://git-scm.com/download/win) and
@@ -54,6 +55,8 @@ Copy the built program from `target/release`; the signatures are built into it, 
 this project. The other computer needs:
 - the same operating system and processor type, and on Linux the same or a newer release
 - the same Python version as the build, such as 3.10 (on Ubuntu, `libpython3.10`)
+- on Windows, that Python's folder (the one holding `python3xx.dll`) on `PATH`, which the python.org installer
+  only does if you select **Add python.exe to PATH**
 - on Linux, `libxkbcommon-x11-0` and `zenity` if the window will be used
 
 Rust is not needed there. Where versions differ, build on that computer instead.

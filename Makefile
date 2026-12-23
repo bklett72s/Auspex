@@ -33,7 +33,11 @@ uninstall: ## Remove the installed program
 run: build ## Build, then open the window
 	"./target/release/$(PROGRAM)"
 
-check: rust ## Check formatting, lint and run the tests
+check: rust ## Check formatting, lint, types and run the tests
 	cargo fmt --check
 	cargo clippy --all-targets --locked -- -D warnings
 	cargo test --locked
+	@if command -v ruff >/dev/null; then ruff check python_scripts && ruff format --check python_scripts; \
+		else echo "Skipped the Python lint: ruff is not installed"; fi
+	@if command -v mypy >/dev/null; then mypy; \
+		else echo "Skipped the Python type check: mypy is not installed"; fi
