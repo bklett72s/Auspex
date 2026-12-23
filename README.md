@@ -11,19 +11,24 @@ Needs Rust 1.88 or later ([rustup.rs](https://rustup.rs)) and Python 3.10 to 3.1
 file.
 
 ### Ubuntu/WSL
-1. Install the system packages. The last two are only for the window and its file pickers.
+1. Install Rust from [rustup.rs](https://rustup.rs), then open a new terminal.
+2. Download the project.
 
-       sudo apt install build-essential git python3-dev libxkbcommon-x11-0 zenity
-
-2. Download and build.
-
+       sudo apt install git make
        git clone https://github.com/bklett72s/directory_interrogator.git
        cd directory_interrogator
-       cargo build --release
 
-3. Run it. This opens the window; see [Use](#use) for the command line.
+3. Install the system packages, then build and install the program to `~/.local/bin`.
 
-       ./target/release/directory_interrogator
+       make deps
+       make install
+
+4. Run it. This opens the window; see [Use](#use) for the command line.
+
+       directory_interrogator
+
+If the command is not found, open a new terminal. `make` on its own lists the other commands, such as
+`make check` and `make uninstall`.
 
 ### Windows (PowerShell)
 1. Install [Python](https://www.python.org/downloads/windows/) (3.14 at the latest), [Git](https://git-scm.com/download/win) and
