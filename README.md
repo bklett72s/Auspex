@@ -3,7 +3,8 @@
 ## Purpose
 Reviews files, folders and archives in a memory safe way and produces a Bill of Materials (BOM): a CSV
 listing every file with its size, type, extension and SHA-256 hash. Archives inside archives are opened
-too, however deeply they are nested (up to a configurable limit).
+too, however deeply they are nested (up to a configurable limit). Files are identified by their magic bytes,
+and those that don't match their extension are flagged, to help vet files before and after a transfer.
 
 ## Use
 ### Window
@@ -13,7 +14,8 @@ Run without arguments:
 
 Add files, folders or archives with the buttons, by typing a path, or by dropping them on the window.
 Choose the folder to save the BOM in, then select **Scan and save BOM**. Files are read where they are;
-nothing is copied or sent anywhere.
+nothing is copied or sent anywhere. The results can be narrowed to the files that were not fully read, or that
+don't match their extension.
 
 ### Command line
 
@@ -45,8 +47,7 @@ A file is a `MISMATCH` when:
 - it has a text or source extension, such as `.txt`, `.py`, `.ps1` or `.rs`, but has a zero byte anywhere in it
 
 Readable text under a text extension is a `match`. Other disguises are not caught, such as one script language
-named as another, or a script renamed to `.dat`. A `match` only means the start of the file
-fits. It does not show that the file is safe.
+named as another, or a script renamed to `.dat`. A `match` does not show that the file is safe.
 
 `type_basis` says how the type was decided: by `signature`, `signature + extension`, `content`, or `none`.
 The `notes` column explains anything that could not be fully read, such as a damaged or
@@ -57,6 +58,11 @@ password-protected archive, so check it before treating a BOM as complete.
   OLE2 (DOC, XLS, PPT, MSG, MSI)
 - **Noted but not opened:** RAR, CAB, ISO, LZ4, RPM, AR/DEB, and password-protected archives
 - **Not detected:** archives embedded in another file, such as self-extracting installers
+
+In the older Office formats (DOC, XLS, PPT):
+- password protection is not detected
+- macro code is listed as stored, still compressed
+- a file inserted as an OLE package keeps its wrapper, so its hash differs from the original's
 
 Archives are recognised by content, not file name. Symbolic links are listed but not followed.
 
