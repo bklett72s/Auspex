@@ -12,7 +12,7 @@ help: ## List these commands
 
 deps: ## Install the system packages (uses sudo)
 	sudo apt-get update
-	sudo apt-get install build-essential python3-dev libxkbcommon-x11-0 zenity
+	sudo apt-get install build-essential python3 libxkbcommon-x11-0 zenity
 
 rust:
 	@command -v cargo >/dev/null || { \

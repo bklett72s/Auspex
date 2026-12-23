@@ -1,4 +1,6 @@
+import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Final, TypedDict
 
 # namespace definition
@@ -55,7 +57,43 @@ def extract_magic_bit_data(xml_bytes: bytes) -> list[FormatSignature]:
         for sig_ref in fmt.findall("pronom:InternalSignatureID", NS):
             data = signatures.get(sig_ref.text or "")
             if data is not None:
-                matched_data.append({"Name": fmt.attrib["Name"], "Extensions": extensions, **data})
+                matched_data.append(
+                    {
+                        "Name": fmt.attrib["Name"],
+                        "Extensions": extensions,
+                        "Signature": data["Signature"],
+                        "MinOffset": data["MinOffset"],
+                        "MaxOffset": data["MaxOffset"],
+                    }
+                )
 
     matched_data.sort(key=lambda x: x["Name"])
     return matched_data
+
+
+def rust_string(text: str) -> str:
+    """Return `text` as a Rust string literal."""
+    escaped = "".join(
+        "\\" + c if c in '\\"' else c if c.isprintable() else f"\\u{{{ord(c):x}}}" for c in text
+    )
+    return f'"{escaped}"'
+
+
+def rust_table(signatures: list[FormatSignature]) -> str:
+    """Return the signatures as a Rust expression of type `&[Signature]`."""
+    rows: list[str] = []
+    for sig in signatures:
+        data = "".join(f"\\x{byte:02x}" for byte in bytes.fromhex(sig["Signature"]))
+        extensions = ", ".join(rust_string(e) for e in sig["Extensions"])
+        rows.append(
+            f'Signature {{ name: {rust_string(sig["Name"])}, bytes: b"{data}", '
+            f"extensions: &[{extensions}], min_offset: {sig['MinOffset']}, "
+            f"max_offset: {sig['MaxOffset']} }},\n"
+        )
+    return "&[\n" + "".join(rows) + "]\n"
+
+
+if __name__ == "__main__":
+    xml_path, out_path = sys.argv[1:]
+    table = rust_table(extract_magic_bit_data(Path(xml_path).read_bytes()))
+    Path(out_path).write_text(table, encoding="utf-8", newline="\n")

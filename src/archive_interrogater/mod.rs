@@ -377,7 +377,10 @@ fn stream_name(path: &str) -> String {
     path.trim_start_matches(['/', '\\'])
         .chars()
         .map(|c| {
-            if c.is_control() {
+            if c == '\\' {
+                // Windows joins the parts of a path with this; the BOM always uses `/`
+                "/".to_string()
+            } else if c.is_control() {
                 format!("[{}]", u32::from(c))
             } else {
                 c.to_string()

@@ -1,6 +1,6 @@
 [package]
 name = "auspex"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.88"
 
@@ -15,8 +15,6 @@ egui_extras = { version = "0.33", default-features = false }
 flate2 = "1.1.11"
 hex = "0.4.3"
 lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
-pyo3 = { version = "0.28.2", features = ["auto-initialize"] }
-pyo3-ffi = "0.28.2"
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 ruzstd = "0.9.1"
 serde = { version = "1.0.228", features = ["derive"] }

@@ -7,8 +7,10 @@ too, however deeply they are nested (up to a configurable limit). Files are iden
 and those that don't match their extension are flagged, to help vet files before and after a transfer.
 
 ## Install
-Needs Rust 1.88 or later ([rustup.rs](https://rustup.rs)) and Python 3.10 to 3.14, which reads the signature
-file.
+Ready-made Windows and Linux programs are on the
+[releases page](https://github.com/bklett72s/auspex/releases). To build it yourself, you need Rust 1.88 or later
+([rustup.rs](https://rustup.rs)) and Python 3.10 or later. Python only reads the signature file during the
+build; the built program does not need it.
 
 ### Ubuntu/WSL
 1. Install Rust from [rustup.rs](https://rustup.rs), then open a new terminal.
@@ -32,7 +34,7 @@ If the command is not found, open a new terminal. `make` on its own lists the ot
 `make check` also lints and type-checks the Python script if `ruff` and `mypy` are installed.
 
 ### Windows (PowerShell)
-1. Install [Python](https://www.python.org/downloads/windows/) (3.14 at the latest), [Git](https://git-scm.com/download/win) and
+1. Install [Python](https://www.python.org/downloads/windows/), [Git](https://git-scm.com/download/win) and
    Rust, including the Visual Studio C++ build tools that the Rust installer offers.
 2. Download and build.
 
@@ -44,22 +46,20 @@ If the command is not found, open a new terminal. `make` on its own lists the ot
 
        .\target\release\auspex.exe
 
-If Python is not found, or the program stops with "No module named 'encodings'", point it at your Python folder
-before building and running. `py -0p` lists where Python is installed.
+The build tries `python3`, `python`, then `py`. To pick a particular Python, set `PYTHON` first:
 
-    $py = "C:\path\to\python-folder"
-    $env:PYO3_PYTHON = "$py\python.exe"; $env:PYTHONHOME = $py; $env:PATH = "$py;$env:PATH"
+    $env:PYTHON = "C:\path\to\python.exe"
+
+The program includes the Visual C++ runtime (set in `.cargo/config.toml`, which setting `RUSTFLAGS` overrides).
 
 ### Deploy to another computer
-Copy the built program from `target/release`; the signatures are built into it, so it needs no other files from
-this project. The other computer needs:
-- the same operating system and processor type, and on Linux the same or a newer release
-- the same Python version as the build, such as 3.10 (on Ubuntu, `libpython3.10`)
-- on Windows, that Python's folder (the one holding `python3xx.dll`) on `PATH`, which the python.org installer
-  only does if you select **Add python.exe to PATH**
-- on Linux, `libxkbcommon-x11-0` and `zenity` if the window will be used
+Copy the built program; it needs no other files from this project, and neither Rust nor Python. The other
+computer needs the same operating system and processor type, and on Linux the same or a newer release, plus
+`libxkbcommon-x11-0` and `zenity` if the window will be used.
 
-Rust is not needed there. Where versions differ, build on that computer instead.
+The downloads from the releases page are:
+- **Windows:** 64-bit; needs nothing else
+- **Linux:** x86_64, built on Ubuntu 22.04; needs glibc 2.35 or later, plus the two packages above for the window
 
 ## Use
 The commands below build the program first if needed. With a built copy, replace `cargo run --release --` with

@@ -1,7 +1,3 @@
-use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
-use pyo3_ffi::c_str;
-
 /// How much of the start of a file is needed to test the signatures. The furthest
 /// signature in the DROID file starts at offset 103,252.
 pub const HEADER_LEN: usize = 128 * 1024;
@@ -12,9 +8,9 @@ const MIN_TRUSTED_LEN: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct Signature {
-    pub name: String,
-    pub bytes: Vec<u8>,
-    pub extensions: Vec<String>,
+    pub name: &'static str,
+    pub bytes: &'static [u8],
+    pub extensions: &'static [&'static str],
     pub min_offset: usize,
     pub max_offset: usize,
 }
@@ -68,40 +64,10 @@ fn required_magic(extension: &str) -> Option<&'static [&'static [u8]]> {
     })
 }
 
-/// Reads the signatures from the National Archives XML file. The script and the XML are
-/// both compiled in, so this works from any working directory.
-pub fn load_signatures() -> PyResult<Vec<Signature>> {
-    Python::attach(|py| {
-        let script = c_str!(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/python_scripts/magic_bit_scraper.py"
-        )));
-        let xml = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/data/DROID_SignatureFile_V122.xml"
-        ));
-
-        let result =
-            PyModule::from_code(py, script, c"magic_bit_scraper.py", c"magic_bit_scraper")?
-                .getattr("extract_magic_bit_data")?
-                .call1((PyBytes::new(py, xml),))?;
-
-        let mut signatures = Vec::new();
-        for item in result.cast::<PyList>()?.iter() {
-            let dict = item.cast::<PyDict>()?;
-            let field = |key: &str| dict.as_any().get_item(key);
-            let hex_bytes: String = field("Signature")?.extract()?;
-            signatures.push(Signature {
-                name: field("Name")?.extract()?,
-                bytes: hex::decode(&hex_bytes)
-                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
-                extensions: field("Extensions")?.extract()?,
-                min_offset: field("MinOffset")?.extract()?,
-                max_offset: field("MaxOffset")?.extract()?,
-            });
-        }
-        Ok(signatures)
-    })
+/// The signatures from the National Archives XML file, which `build.rs` turns into a table
+/// when the program is built.
+pub fn load_signatures() -> &'static [Signature] {
+    include!(concat!(env!("OUT_DIR"), "/signatures.rs"))
 }
 
 impl Signature {
@@ -267,7 +233,7 @@ pub fn determine(header: &[u8], extension: &str, signatures: &[Signature]) -> De
     let mut best: Vec<(&Signature, bool)> = Vec::new();
     let mut best_rank = (0, false);
     for sig in signatures.iter().filter(|s| s.matches(header)) {
-        let ext_agrees = sig.extensions.iter().any(|e| e == extension);
+        let ext_agrees = sig.extensions.contains(&extension);
         if !sig.counts(ext_agrees) {
             continue;
         }
@@ -282,7 +248,7 @@ pub fn determine(header: &[u8], extension: &str, signatures: &[Signature]) -> De
     }
 
     if !best.is_empty() {
-        let mut names: Vec<&str> = best.iter().map(|(s, _)| s.name.as_str()).collect();
+        let mut names: Vec<&str> = best.iter().map(|(s, _)| s.name).collect();
         names.sort_unstable();
         names.dedup();
         return Determination {
@@ -325,7 +291,7 @@ mod tests {
     use super::*;
 
     fn check(header: &[u8], ext: &str) -> Determination {
-        determine(header, ext, &load_signatures().unwrap())
+        determine(header, ext, load_signatures())
     }
 
     #[test]
@@ -356,9 +322,9 @@ mod tests {
     #[test]
     fn offset_signatures_match_only_at_their_offset() {
         let sig = Signature {
-            name: "X".into(),
-            bytes: b"ustar".to_vec(),
-            extensions: vec![],
+            name: "X",
+            bytes: b"ustar",
+            extensions: &[],
             min_offset: 4,
             max_offset: 6,
         };

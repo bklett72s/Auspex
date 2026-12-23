@@ -29,7 +29,7 @@ struct Job {
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<(usize, String)>>,
     /// The rows, or `None` if the scan was cancelled
-    result: Receiver<Result<Option<Vec<Row>>, String>>,
+    result: Receiver<Option<Vec<Row>>>,
 }
 
 #[derive(Default)]
@@ -120,25 +120,21 @@ impl App {
             .collect();
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Mutex::new((0, "Loading file signatures".to_string())));
+        let progress = Arc::new(Mutex::new((0, "Starting".to_string())));
         let (sender, result) = channel();
         let (sources, limits) = (self.sources.clone(), self.limits);
         let (thread_cancel, thread_progress) = (cancel.clone(), progress.clone());
 
         let spawned = scanner::spawn(move || {
-            let outcome = file_type_eval::load_signatures()
-                .map_err(|e| format!("Could not load file signatures: {e}"))
-                .map(|signatures| {
-                    scanner::scan(
-                        &sources,
-                        &signatures,
-                        limits,
-                        &thread_cancel,
-                        &|count, path| {
-                            *thread_progress.lock().unwrap() = (count, path.to_string());
-                        },
-                    )
-                });
+            let outcome = scanner::scan(
+                &sources,
+                file_type_eval::load_signatures(),
+                limits,
+                &thread_cancel,
+                &|count, path| {
+                    *thread_progress.lock().unwrap() = (count, path.to_string());
+                },
+            );
             let _ = sender.send(outcome);
         });
         match spawned {
@@ -161,9 +157,8 @@ impl App {
             Err(TryRecvError::Disconnected) => {
                 self.error = Some("The scan stopped unexpectedly".into());
             }
-            Ok(Err(e)) => self.error = Some(e),
-            Ok(Ok(None)) => self.status = Some("Scan cancelled. No BOM was saved."),
-            Ok(Ok(Some(rows))) => {
+            Ok(None) => self.status = Some("Scan cancelled. No BOM was saved."),
+            Ok(Some(rows)) => {
                 self.rows = rows;
                 self.save();
             }
@@ -468,7 +463,7 @@ mod tests {
         let mut app = App::new(Some(output.path().into()), Limits::default());
         app.add_sources([input.path().to_path_buf()]);
         app.start();
-        // Set before the signatures have loaded, so the scan cannot have finished
+        // Set straight away, before the scan can have finished
         app.job
             .as_ref()
             .unwrap()

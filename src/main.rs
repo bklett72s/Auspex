@@ -58,11 +58,9 @@ fn run_cli(sources: Vec<PathBuf>, output: PathBuf, limits: scanner::Limits) -> R
         .map_err(|e| format!("Cannot write to {}: {e}", output.display()))?;
 
     let rows = scanner::spawn(move || {
-        let signatures = file_type_eval::load_signatures()
-            .map_err(|e| format!("Could not load file signatures: {e}"))?;
         scanner::scan(
             &sources,
-            &signatures,
+            file_type_eval::load_signatures(),
             limits,
             &AtomicBool::new(false),
             &|_, _| {},
