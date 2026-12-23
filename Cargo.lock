@@ -167,6 +167,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "auspex"
+version = "1.0.0"
+dependencies = [
+ "bzip2",
+ "cfb",
+ "chrono",
+ "clap",
+ "csv",
+ "eframe",
+ "egui_extras",
+ "flate2",
+ "hex",
+ "lzma-rust2 0.27.0",
+ "pyo3",
+ "pyo3-ffi",
+ "rfd",
+ "ruzstd",
+ "serde",
+ "sevenz-rust2",
+ "sha2",
+ "tar",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -569,32 +595,6 @@ dependencies = [
  "block-buffer",
  "const-oid",
  "crypto-common",
-]
-
-[[package]]
-name = "directory_interrogator"
-version = "1.0.0"
-dependencies = [
- "bzip2",
- "cfb",
- "chrono",
- "clap",
- "csv",
- "eframe",
- "egui_extras",
- "flate2",
- "hex",
- "lzma-rust2 0.27.0",
- "pyo3",
- "pyo3-ffi",
- "rfd",
- "ruzstd",
- "serde",
- "sevenz-rust2",
- "sha2",
- "tar",
- "tempfile",
- "zip",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-# directory_interrogator
+# Auspex
 
 ## Purpose
 Reviews files, folders and archives in a memory safe way and produces a Bill of Materials (BOM): a CSV
@@ -15,8 +15,8 @@ file.
 2. Download the project.
 
        sudo apt install git make
-       git clone https://github.com/bklett72s/directory_interrogator.git
-       cd directory_interrogator
+       git clone https://github.com/bklett72s/auspex.git
+       cd auspex
 
 3. Install the system packages, then build and install the program to `~/.local/bin`.
 
@@ -25,7 +25,7 @@ file.
 
 4. Run it. This opens the window; see [Use](#use) for the command line.
 
-       directory_interrogator
+       auspex
 
 If the command is not found, open a new terminal. `make` on its own lists the other commands, such as
 `make check` and `make uninstall`.
@@ -36,13 +36,13 @@ If the command is not found, open a new terminal. `make` on its own lists the ot
    Rust, including the Visual Studio C++ build tools that the Rust installer offers.
 2. Download and build.
 
-       git clone https://github.com/bklett72s/directory_interrogator.git
-       cd directory_interrogator
+       git clone https://github.com/bklett72s/auspex.git
+       cd auspex
        cargo build --release
 
 3. Run it.
 
-       .\target\release\directory_interrogator.exe
+       .\target\release\auspex.exe
 
 If Python is not found, or the program stops with "No module named 'encodings'", point it at your Python folder
 before building and running. `py -0p` lists where Python is installed.

@@ -5,7 +5,7 @@ use std::fs;
 use std::process::{Command, Output};
 
 fn run(args: &[&OsStr]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_directory_interrogator"))
+    Command::new(env!("CARGO_BIN_EXE_auspex"))
         .args(args)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")

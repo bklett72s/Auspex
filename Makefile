@@ -2,7 +2,7 @@
 
 PREFIX ?= $(HOME)/.local
 BINDIR := $(DESTDIR)$(PREFIX)/bin
-PROGRAM := directory_interrogator
+PROGRAM := auspex
 
 .DEFAULT_GOAL := help
 .PHONY: help deps rust build install uninstall run check

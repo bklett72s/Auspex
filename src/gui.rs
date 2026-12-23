@@ -18,7 +18,7 @@ pub fn run(destination: Option<PathBuf>, limits: Limits) -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Directory Interrogator",
+        "Auspex",
         options,
         Box::new(move |_| Ok(Box::new(App::new(destination, limits)))),
     )
@@ -344,7 +344,7 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Directory Interrogator");
+            ui.heading("Auspex");
             ui.weak("Lists every file, including those inside nested archives, with its type, size and hash.");
             ui.add_space(10.0);
 
