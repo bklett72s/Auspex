@@ -1,4 +1,4 @@
-use crate::scanner::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_UNPACKED_GB};
+use crate::scanner::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_UNPACKED_GB};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -22,6 +22,10 @@ pub struct Args {
     /// Stop unpacking archives after this many GB in total
     #[arg(long, default_value_t = DEFAULT_MAX_UNPACKED_GB, value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
     pub max_unpacked_gb: u64,
+
+    /// Stop after listing this many entries from inside archives
+    #[arg(long, default_value_t = DEFAULT_MAX_ENTRIES, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_entries: u64,
 }
 
 // Capped because each level uses some of the scanning thread's stack

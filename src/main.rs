@@ -29,6 +29,7 @@ fn main() -> ExitCode {
     let limits = scanner::Limits {
         max_depth: args.max_depth,
         max_unpacked_bytes: args.max_unpacked_gb << 30,
+        max_entries: args.max_entries,
     };
 
     let result = match args.output {

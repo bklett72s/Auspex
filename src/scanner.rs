@@ -21,16 +21,20 @@ const STACK_BYTES: usize = 64 * 1024 * 1024;
 pub struct Limits {
     pub max_depth: usize,
     pub max_unpacked_bytes: u64,
+    /// Entries listed from inside archives, which bounds the memory the BOM uses
+    pub max_entries: u64,
 }
 
 pub const DEFAULT_MAX_DEPTH: usize = 32;
 pub const DEFAULT_MAX_UNPACKED_GB: u64 = 50;
+pub const DEFAULT_MAX_ENTRIES: u64 = 1_000_000;
 
 impl Default for Limits {
     fn default() -> Self {
         Limits {
             max_depth: DEFAULT_MAX_DEPTH,
             max_unpacked_bytes: DEFAULT_MAX_UNPACKED_GB << 30,
+            max_entries: DEFAULT_MAX_ENTRIES,
         }
     }
 }
@@ -43,6 +47,7 @@ pub struct Scanner<'a> {
     progress: &'a dyn Fn(usize, &str),
     rows: Vec<Row>,
     unpacked: u64,
+    entries: u64,
 }
 
 /// Runs `job` on a thread with enough stack for deeply nested archives.
@@ -71,6 +76,7 @@ pub fn scan(
         progress,
         rows: Vec::new(),
         unpacked: 0,
+        entries: 0,
     };
     for source in sources {
         let root = std::path::absolute(source).unwrap_or_else(|_| source.clone());
@@ -165,6 +171,11 @@ impl Scanner<'_> {
     ) -> Result<(), String> {
         let mut stopped = None;
         let listed = archives::for_each_entry(kind, data, path, &mut |name, entry| {
+            if self.entries >= self.limits.max_entries {
+                stopped = Some("the limit on total archive entries was reached".to_string());
+                return ControlFlow::Break(());
+            }
+            self.entries += 1;
             let entry_path = format!("{path}!/{name}");
             match entry {
                 Entry::Unreadable(reason) => self.add_unreadable(entry_path, depth, reason),

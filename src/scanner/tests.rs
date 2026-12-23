@@ -298,3 +298,169 @@ fn bom_is_written_without_overwriting() {
     assert_eq!(&last[0], "a.zip!/odd, \"name\".txt");
     assert_eq!(&last[5], HELLO_SHA);
 }
+
+#[test]
+fn zip_entries_sharing_a_name_are_all_listed() {
+    let mut data = zip_of(&[("a.txt", b"hello"), ("b.txt", b"second"), ("c.txt", b"3")]);
+    // The writer refuses duplicate names, so rename an entry afterwards
+    for i in 0..data.len() - 5 {
+        if &data[i..i + 5] == b"b.txt" {
+            data[i] = b'a';
+        }
+    }
+    let rows = scan_with("a.zip", &data, Limits::default());
+    assert_eq!(
+        paths(&rows),
+        ["a.zip", "a.zip!/a.txt", "a.zip!/a.txt", "a.zip!/c.txt"]
+    );
+    assert_eq!(rows[1].sha256, HELLO_SHA);
+    assert_eq!(rows[2].size_bytes, Some(6));
+    assert!(rows.iter().all(|r| r.notes.is_empty()), "{rows:?}");
+}
+
+#[test]
+fn tar_entries_after_an_end_marker_are_listed() {
+    let data = [tar_of(&[("a.txt", b"hello")]), tar_of(&[("b.txt", b"2")])].concat();
+    let rows = scan_with("a.tar", &data, Limits::default());
+    assert_eq!(paths(&rows), ["a.tar", "a.tar!/a.txt", "a.tar!/b.txt"]);
+}
+
+#[test]
+fn the_entry_limit_is_enforced_and_reported() {
+    let data = zip_of(&[("1", b"a"), ("2", b"b"), ("3", b"c")]);
+    let limit = |max_entries| Limits {
+        max_entries,
+        ..Limits::default()
+    };
+    let rows = scan_with("a.zip", &data, limit(2));
+    assert_eq!(paths(&rows), ["a.zip", "a.zip!/1", "a.zip!/2"]);
+    assert!(rows[0].notes.contains("limit on total archive entries"));
+    let rows = scan_with("a.zip", &data, limit(3));
+    assert!(rows.iter().all(|r| r.notes.is_empty()), "{rows:?}");
+}
+
+#[test]
+fn zip_links_and_encrypted_entries_are_noted() {
+    use zip::unstable::write::FileOptionsExt;
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let plain = zip::write::SimpleFileOptions::default();
+    w.add_symlink("link", "/etc/passwd", plain).unwrap();
+    w.start_file("secret", plain.with_deprecated_encryption(b"pw").unwrap())
+        .unwrap();
+    w.write_all(b"hidden").unwrap();
+    w.start_file("open", plain).unwrap();
+    w.write_all(b"hello").unwrap();
+    let data = w.finish().unwrap().into_inner();
+
+    let rows = scan_with("a.zip", &data, Limits::default());
+    assert_eq!(
+        paths(&rows),
+        ["a.zip", "a.zip!/link", "a.zip!/secret", "a.zip!/open"]
+    );
+    assert_eq!(rows[1].notes, "Symbolic link to /etc/passwd");
+    assert!(rows[2].notes.starts_with("Could not be unpacked"));
+    assert_eq!(rows[2].sha256, "");
+    assert_eq!(rows[3].sha256, HELLO_SHA);
+}
+
+#[test]
+fn tar_links_and_special_files_are_noted() {
+    let mut b = tar::Builder::new(Vec::new());
+    for (name, kind) in [
+        ("soft", tar::EntryType::Symlink),
+        ("hard", tar::EntryType::Link),
+        ("pipe", tar::EntryType::Fifo),
+        ("folder", tar::EntryType::Directory),
+    ] {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(0);
+        if kind.is_symlink() || kind.is_hard_link() {
+            h.set_link_name("target").unwrap();
+        }
+        b.append_data(&mut h, name, io::empty()).unwrap();
+    }
+    let rows = scan_with("a.tar", &b.into_inner().unwrap(), Limits::default());
+    let notes: Vec<&str> = rows[1..].iter().map(|r| r.notes.as_str()).collect();
+    // Folders are left out
+    assert_eq!(
+        notes,
+        [
+            "Link to target",
+            "Link to target",
+            "Special file (pipe or device)"
+        ]
+    );
+}
+
+#[test]
+fn junk_after_a_tar_is_noted() {
+    let data = [tar_of(&[("a.txt", b"hello")]), vec![b'x'; 1024]].concat();
+    let rows = scan_with("a.tar", &data, Limits::default());
+    assert_eq!(paths(&rows), ["a.tar", "a.tar!/a.txt"]);
+    assert!(rows[0].notes.starts_with("Contents not fully listed"));
+}
+
+#[test]
+fn unsupported_archives_are_named_and_noted() {
+    let mut iso = vec![0u8; 40_000];
+    iso[32769..32774].copy_from_slice(b"CD001");
+    for (data, kind) in [
+        (b"Rar!\x1a\x07\x01\0".to_vec(), "RAR"),
+        (b"MSCF\0\0\0\0".to_vec(), "CAB"),
+        (b"\x04\x22\x4d\x18".to_vec(), "LZ4"),
+        (b"\xed\xab\xee\xdb".to_vec(), "RPM"),
+        (b"!<arch>\n".to_vec(), "AR/DEB"),
+        (iso, "ISO"),
+    ] {
+        let rows = scan_with("a.bin", &data, Limits::default());
+        assert_eq!(rows.len(), 1, "{kind}");
+        assert_eq!(rows[0].file_type, format!("{kind} archive"));
+        assert_eq!(rows[0].type_basis, "content");
+        assert!(rows[0].notes.contains("not supported"), "{kind}");
+    }
+}
+
+#[test]
+fn zstandard_skippable_frames_are_passed_over() {
+    let skippable = b"\x50\x2a\x4d\x18\x03\0\0\0abc".to_vec();
+    let data = [zst(b"hel"), skippable, zst(b"lo")].concat();
+    let rows = scan_with("a.zst", &data, Limits::default());
+    assert_eq!(rows[1].sha256, HELLO_SHA, "{rows:?}");
+}
+
+#[test]
+fn decompressed_files_are_named_after_the_archive() {
+    for (name, inside) in [
+        ("notes.txt.GZ", "notes.txt"),
+        ("a.tbz2", "a.tar"),
+        ("photo.jpg", "photo.jpg (decompressed)"),
+        (".gz", ".gz (decompressed)"),
+        ("plain", "plain (decompressed)"),
+    ] {
+        let rows = scan_with(name, &gz(b"hello"), Limits::default());
+        assert_eq!(rows[1].path, format!("{name}!/{inside}"));
+    }
+}
+
+#[test]
+fn extensions_are_lowercase_and_come_from_the_name_only() {
+    let data = zip_of(&[("v1.2/README", b"x"), ("Photo.JPG", b"x")]);
+    let rows = scan_with("A.ZIP", &data, Limits::default());
+    let extensions: Vec<&str> = rows.iter().map(|r| r.extension.as_str()).collect();
+    assert_eq!(extensions, [".zip", "", ".jpg"]);
+}
+
+#[test]
+fn cancelling_part_way_returns_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.zip");
+    std::fs::write(&file, zip_of(&[("1", b"a"), ("2", b"b")])).unwrap();
+    let cancel = AtomicBool::new(false);
+    let rows = scan(&[file], &[], Limits::default(), &cancel, &|count, _| {
+        if count == 1 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    assert!(rows.is_none());
+}

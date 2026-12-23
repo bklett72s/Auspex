@@ -138,33 +138,150 @@ fn read_zip(
     data: &mut dyn ReadSeek,
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> Result<(), String> {
-    let mut archive = zip::ZipArchive::new(data).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(&mut *data).map_err(|e| e.to_string())?;
+    if archive.has_duplicate_names() {
+        let (start, offset) = (archive.central_directory_start(), archive.offset());
+        drop(archive);
+        return read_zip_by_record(data, start, offset, visit);
+    }
     for i in 0..archive.len() {
-        let name = match archive.name_for_index(i) {
-            Some(Ok(name)) => name.into_owned(),
-            _ => format!("(unreadable name, entry {i})"),
-        };
-        let flow = match archive.by_index(i) {
-            Ok(file) if file.is_dir() => ControlFlow::Continue(()),
-            Ok(mut file) if file.is_symlink() => {
-                let mut target = String::new();
-                let _ = (&mut file).take(4096).read_to_string(&mut target);
-                visit(
-                    name,
-                    Entry::Unreadable(format!("Symbolic link to {target}")),
-                )
-            }
-            Ok(mut file) => visit(name, Entry::File(&mut file)),
-            Err(e) => visit(
-                name,
-                Entry::Unreadable(format!("Could not be unpacked: {e}")),
-            ),
-        };
-        if flow.is_break() {
+        if visit_zip_entry(&mut archive, i, visit).is_break() {
             break;
         }
     }
     Ok(())
+}
+
+fn visit_zip_entry<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    i: usize,
+    visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let name = match archive.name_for_index(i) {
+        Some(Ok(name)) => name.into_owned(),
+        _ => format!("(unreadable name, entry {i})"),
+    };
+    match archive.by_index(i) {
+        Ok(file) if file.is_dir() => ControlFlow::Continue(()),
+        Ok(mut file) if file.is_symlink() => {
+            let mut target = String::new();
+            let _ = (&mut file).take(4096).read_to_string(&mut target);
+            visit(
+                name,
+                Entry::Unreadable(format!("Symbolic link to {target}")),
+            )
+        }
+        Ok(mut file) => visit(name, Entry::File(&mut file)),
+        Err(e) => visit(
+            name,
+            Entry::Unreadable(format!("Could not be unpacked: {e}")),
+        ),
+    }
+}
+
+/// Lists a ZIP in which names repeat. The ZIP library keeps only the last entry of each name,
+/// so each record of the central directory is opened as the only entry of its own archive.
+fn read_zip_by_record(
+    data: &mut dyn ReadSeek,
+    directory_start: u64,
+    offset: u64,
+    visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
+) -> Result<(), String> {
+    let mut position = directory_start;
+    while let Some(record) = read_directory_record(data, position).map_err(|e| e.to_string())? {
+        position += record.len() as u64;
+        let view = OneEntryZip {
+            tail: directory_tail(record, directory_start, offset),
+            data: &mut *data,
+            split: directory_start,
+            position: 0,
+        };
+        let mut archive = zip::ZipArchive::new(view).map_err(|e| e.to_string())?;
+        if visit_zip_entry(&mut archive, 0, visit).is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The central directory record at `position`, or `None` after the last one.
+fn read_directory_record(data: &mut dyn ReadSeek, position: u64) -> io::Result<Option<Vec<u8>>> {
+    data.seek(SeekFrom::Start(position))?;
+    let mut record = vec![0; 46];
+    data.read_exact(&mut record[..4])?;
+    if record[..4] != *b"PK\x01\x02" {
+        return Ok(None);
+    }
+    data.read_exact(&mut record[4..])?;
+    // The name, extra field and comment follow the fixed part
+    let rest: usize = [28, 30, 32]
+        .iter()
+        .map(|&i| usize::from(u16::from_le_bytes([record[i], record[i + 1]])))
+        .sum();
+    record.resize(46 + rest, 0);
+    data.read_exact(&mut record[46..])?;
+    Ok(Some(record))
+}
+
+/// A central directory holding only `record`, with the ZIP64 end records so that any
+/// position in the file can be expressed.
+fn directory_tail(mut record: Vec<u8>, directory_start: u64, offset: u64) -> Vec<u8> {
+    let size = record.len() as u64;
+    let relative = directory_start - offset;
+    // ZIP64 end of central directory
+    record.extend(b"PK\x06\x06");
+    record.extend(44u64.to_le_bytes());
+    record.extend([45, 0, 45, 0]);
+    record.extend([0; 8]);
+    for value in [1, 1, size, relative] {
+        record.extend(value.to_le_bytes());
+    }
+    // ZIP64 locator
+    record.extend(b"PK\x06\x07");
+    record.extend([0; 4]);
+    record.extend((relative + size).to_le_bytes());
+    record.extend(1u32.to_le_bytes());
+    // End of central directory, deferring to the ZIP64 record
+    record.extend(b"PK\x05\x06");
+    record.extend([0; 4]);
+    record.extend([0xff; 12]);
+    record.extend([0; 2]);
+    record
+}
+
+/// The first `split` bytes of `data` followed by `tail`.
+struct OneEntryZip<'a> {
+    data: &'a mut dyn ReadSeek,
+    split: u64,
+    tail: Vec<u8>,
+    position: u64,
+}
+
+impl Read for OneEntryZip<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = if self.position < self.split {
+            self.data.seek(SeekFrom::Start(self.position))?;
+            Read::take(&mut *self.data, self.split - self.position).read(buf)?
+        } else {
+            let from = (self.position - self.split).min(self.tail.len() as u64) as usize;
+            (&self.tail[from..]).read(buf)?
+        };
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for OneEntryZip<'_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let end = self.split + self.tail.len() as u64;
+        let position = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => end.checked_add_signed(n),
+            SeekFrom::Current(n) => self.position.checked_add_signed(n),
+        };
+        self.position = position.ok_or_else(|| io::Error::other("seek out of range"))?;
+        Ok(self.position)
+    }
 }
 
 fn read_7z(
@@ -188,6 +305,8 @@ fn read_tar(
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> Result<(), String> {
     let mut archive = tar::Archive::new(data);
+    // Keep going past end markers, or the rest of joined archives would be left out
+    archive.set_ignore_zeros(true);
     for entry in archive.entries().map_err(|e| e.to_string())? {
         let mut entry = entry.map_err(|e| e.to_string())?;
         let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();

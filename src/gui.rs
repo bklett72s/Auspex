@@ -445,4 +445,43 @@ mod tests {
         assert!(app.job.is_none());
         assert!(app.error.unwrap().contains("Cannot save to"));
     }
+
+    #[test]
+    fn cancelling_saves_nothing() {
+        let input = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        std::fs::write(input.path().join("a.txt"), "hello").unwrap();
+
+        let mut app = App::new(Some(output.path().into()), Limits::default());
+        app.add_sources([input.path().to_path_buf()]);
+        app.start();
+        // Set before the signatures have loaded, so the scan cannot have finished
+        app.job
+            .as_ref()
+            .unwrap()
+            .cancel
+            .store(true, Ordering::Relaxed);
+        wait(&mut app);
+        assert_eq!(app.status, Some("Scan cancelled. No BOM was saved."));
+        assert_eq!(app.saved_to, None);
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_failed_save_can_be_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+
+        let mut app = App::new(Some(blocked.clone()), Limits::default());
+        app.rows = vec![Row::default()];
+        app.save();
+        assert!(app.error.as_ref().unwrap().contains("could not be saved"));
+        assert_eq!(app.saved_to, None);
+
+        std::fs::remove_file(&blocked).unwrap();
+        app.save();
+        assert_eq!(app.error, None);
+        assert!(app.saved_to.unwrap().exists());
+    }
 }

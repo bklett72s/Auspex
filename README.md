@@ -25,6 +25,7 @@ nothing is copied or sent anywhere.
 | `-o`, `--output` | Folder to write the BOM to (created if needed) |
 | `--max-depth` | How many archives deep to look (default 32) |
 | `--max-unpacked-gb` | Stop unpacking after this many GB in total (default 50) |
+| `--max-entries` | Stop after listing this many entries from inside archives (default 1,000,000) |
 
 ## The BOM
 Each scan writes a new `bom_<date>_<time>.csv`. A file inside an archive has a path like
