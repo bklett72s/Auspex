@@ -75,6 +75,13 @@ fn run_cli(sources: Vec<PathBuf>, output: PathBuf, limits: scanner::Limits) -> R
 
     let path = bom::write(&output, &rows).map_err(|e| format!("Could not write the BOM: {e}"))?;
     println!("Listed {} items", rows.len());
+    let mismatched = rows
+        .iter()
+        .filter(|r| r.extension_check == file_type_eval::MISMATCH)
+        .count();
+    if mismatched > 0 {
+        println!("{mismatched} do not match their extension; see the extension_check column");
+    }
     let noted = rows.iter().filter(|r| !r.notes.is_empty()).count();
     if noted > 0 {
         println!("{noted} could not be fully read; see the notes column");

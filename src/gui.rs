@@ -46,6 +46,7 @@ struct App {
     error: Option<String>,
     status: Option<&'static str>,
     only_noted: bool,
+    only_mismatched: bool,
 }
 
 impl App {
@@ -268,6 +269,8 @@ impl App {
 
     fn results_ui(&mut self, ui: &mut egui::Ui) {
         let noted = self.rows.iter().filter(|r| !r.notes.is_empty()).count();
+        let mismatch = |r: &Row| r.extension_check == file_type_eval::MISMATCH;
+        let mismatched = self.rows.iter().filter(|r| mismatch(r)).count();
         ui.horizontal(|ui| {
             let inside = self.rows.iter().filter(|r| r.archive_depth > 0).count();
             ui.strong(format!(
@@ -280,13 +283,21 @@ impl App {
                     format!("Show only the {noted} not fully read"),
                 );
             }
+            if mismatched > 0 {
+                ui.checkbox(
+                    &mut self.only_mismatched,
+                    format!("Show only the {mismatched} extension mismatches"),
+                );
+            }
         });
 
         let only_noted = self.only_noted && noted > 0;
+        let only_mismatched = self.only_mismatched && mismatched > 0;
         let shown: Vec<&Row> = self
             .rows
             .iter()
             .filter(|r| !only_noted || !r.notes.is_empty())
+            .filter(|r| !only_mismatched || mismatch(r))
             .collect();
         let cell = |ui: &mut egui::Ui, text: &str, full: &str| {
             ui.add(egui::Label::new(text).truncate())
@@ -298,10 +309,11 @@ impl App {
             .column(Column::initial(400.0).at_least(120.0).clip(true))
             .column(Column::initial(80.0).at_least(50.0).clip(true))
             .column(Column::initial(190.0).at_least(60.0).clip(true))
+            .column(Column::initial(90.0).at_least(60.0).clip(true))
             .column(Column::initial(120.0).at_least(60.0).clip(true))
             .column(Column::remainder().at_least(80.0).clip(true))
             .header(22.0, |mut header| {
-                for title in ["Path", "Bytes", "Type", "SHA-256", "Notes"] {
+                for title in ["Path", "Bytes", "Type", "Extension", "SHA-256", "Notes"] {
                     header.col(|ui| {
                         ui.strong(title);
                     });
@@ -312,7 +324,8 @@ impl App {
                     let row = shown[line.index()];
                     let size = row.size_bytes.map(|s| s.to_string()).unwrap_or_default();
                     line.col(|ui| cell(ui, self.short_path(&row.path), &row.path));
-                    for text in [&size, &row.file_type, &row.sha256, &row.notes] {
+                    let check = row.extension_check.to_string();
+                    for text in [&size, &row.file_type, &check, &row.sha256, &row.notes] {
                         line.col(|ui| cell(ui, text, text));
                     }
                 });

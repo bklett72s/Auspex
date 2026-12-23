@@ -288,6 +288,7 @@ fn bom_is_written_without_overwriting() {
             "size_bytes",
             "file_type",
             "extension",
+            "extension_check",
             "type_basis",
             "sha256",
             "archive_depth",
@@ -296,7 +297,7 @@ fn bom_is_written_without_overwriting() {
     );
     let last = reader.records().last().unwrap().unwrap();
     assert_eq!(&last[0], "a.zip!/odd, \"name\".txt");
-    assert_eq!(&last[5], HELLO_SHA);
+    assert_eq!(&last[6], HELLO_SHA);
 }
 
 #[test]
@@ -463,4 +464,65 @@ fn cancelling_part_way_returns_nothing() {
         }
     });
     assert!(rows.is_none());
+}
+
+fn ole2_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    for (name, data) in files {
+        let path = Path::new("/").join(name);
+        file.create_storage_all(path.parent().unwrap()).unwrap();
+        file.create_stream(&path).unwrap().write_all(data).unwrap();
+    }
+    file.flush().unwrap();
+    file.into_inner().into_inner()
+}
+
+#[test]
+fn old_office_files_are_opened() {
+    // Large streams and small ones are stored differently
+    let large = vec![7; 10_000];
+    let inner = zip_of(&[("c.txt", b"hello")]);
+    let data = ole2_of(&[
+        ("\u{5}SummaryInformation", b"x"),
+        ("WordDocument", &large),
+        ("ObjectPool/embedded", &inner),
+    ]);
+    let rows = scan_with("a.doc", &data, Limits::default());
+    let mut found = paths(&rows);
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            "a.doc",
+            "a.doc!/ObjectPool/embedded",
+            "a.doc!/ObjectPool/embedded!/c.txt",
+            "a.doc!/WordDocument",
+            "a.doc!/[5]SummaryInformation",
+        ]
+    );
+    assert!(rows.iter().any(|r| r.size_bytes == Some(10_000)));
+    assert!(rows.iter().any(|r| r.sha256 == HELLO_SHA));
+    assert!(rows.iter().all(|r| r.notes.is_empty()), "{rows:?}");
+}
+
+#[test]
+fn password_protected_and_damaged_office_files_are_noted() {
+    let data = ole2_of(&[("EncryptedPackage", b"scrambled")]);
+    let rows = scan_with("a.docx", &data, Limits::default());
+    assert!(rows[0].notes.contains("password-protected"), "{rows:?}");
+
+    let rows = scan_with("a.doc", &data[..600], Limits::default());
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].notes.starts_with("Contents not fully listed"));
+}
+
+#[test]
+fn binary_data_added_late_in_a_text_file_is_found() {
+    let clean = "print('hello')\n".repeat(20_000).into_bytes();
+    let rows = scan_with("a.py", &clean, Limits::default());
+    assert_eq!(rows[0].extension_check, "match");
+
+    let tainted = [clean, vec![0; 16]].concat();
+    let rows = scan_with("a.py", &tainted, Limits::default());
+    assert_eq!(rows[0].extension_check, "MISMATCH");
 }

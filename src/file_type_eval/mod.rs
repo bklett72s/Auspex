@@ -24,6 +24,48 @@ pub struct Signature {
 pub struct Determination {
     pub file_type: String,
     pub basis: &'static str,
+    /// Whether the bytes bear out the extension: `match`, `MISMATCH` or `unverified`
+    pub extension_check: &'static str,
+}
+
+pub const MATCH: &str = "match";
+pub const MISMATCH: &str = "MISMATCH";
+pub const UNVERIFIED: &str = "unverified";
+
+/// The bytes that files with a common extension must start with. These settle the question
+/// where the signatures can't: a .docx, for one, only has the signature of a ZIP.
+fn required_magic(extension: &str) -> Option<&'static [&'static [u8]]> {
+    const ZIP: &[u8] = b"PK\x03\x04";
+    const EMPTY_ZIP: &[u8] = b"PK\x05\x06";
+    const OLE2: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
+
+    Some(match extension {
+        "zip" | "jar" | "apk" | "epub" | "odt" | "ods" | "odp" => &[ZIP, EMPTY_ZIP],
+        // Password-protected Office files are OLE2
+        "docx" | "docm" | "dotx" | "dotm" | "xlsx" | "xlsm" | "xlsb" | "xltx" | "xltm" | "pptx"
+        | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" | "vsdx" | "vsdm" => &[ZIP, OLE2],
+        "doc" | "dot" | "xls" | "xlt" | "ppt" | "pot" | "pps" | "vsd" | "pub" | "mpp" | "msi"
+        | "msg" => &[OLE2],
+        "pdf" => &[b"%PDF-"],
+        "rtf" => &[b"{\\rtf"],
+        "png" => &[b"\x89PNG\r\n\x1a\n"],
+        "jpg" | "jpeg" => &[b"\xff\xd8\xff"],
+        "gif" => &[b"GIF87a", b"GIF89a"],
+        "bmp" => &[b"BM"],
+        "tif" | "tiff" => &[b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"],
+        "wav" | "avi" | "webp" => &[b"RIFF"],
+        "exe" | "dll" | "sys" => &[b"MZ"],
+        "class" => &[b"\xca\xfe\xba\xbe"],
+        "gz" | "tgz" => &[b"\x1f\x8b"],
+        "bz2" | "tbz2" => &[b"BZh"],
+        "xz" | "txz" => &[b"\xfd7zXZ\0"],
+        "zst" => &[b"\x28\xb5\x2f\xfd"],
+        "7z" => &[b"7z\xbc\xaf\x27\x1c"],
+        "rar" => &[b"Rar!\x1a\x07"],
+        "rpm" => &[b"\xed\xab\xee\xdb"],
+        "deb" => &[b"!<arch>\n"],
+        _ => return None,
+    })
 }
 
 /// Reads the signatures from the National Archives XML file. The script and the XML are
@@ -81,12 +123,144 @@ impl Signature {
     }
 }
 
+/// Compiled programs, which are a risk under another name
+fn is_program(header: &[u8]) -> bool {
+    // "MZ" alone could be the start of a sentence, so Windows programs must also be binary
+    (header.starts_with(b"MZ") && header.contains(&0))
+        || [&b"\x7fELF"[..], b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"]
+            .iter()
+            .any(|magic| header.starts_with(magic))
+}
+
+fn is_program_extension(extension: &str) -> bool {
+    // Shared libraries are often versioned, as in `libz.so.1`
+    extension.bytes().all(|b| b.is_ascii_digit())
+        || [
+            "exe", "dll", "sys", "com", "scr", "ocx", "cpl", "drv", "efi", "mui", "pyd", "node",
+            "so", "o", "ko", "elf", "bin", "dylib", "ax", "acm", "vxd", "tlb", "fon", "winmd",
+            "exe16", "dll16", "drv16", "mod16",
+        ]
+        .contains(&extension)
+}
+
+/// Extensions that promise readable text
+fn is_text_extension(extension: &str) -> bool {
+    [
+        // Data, documents and configuration
+        "txt",
+        "csv",
+        "tsv",
+        "log",
+        "md",
+        "rst",
+        "json",
+        "xml",
+        "xsd",
+        "html",
+        "htm",
+        "css",
+        "svg",
+        "yaml",
+        "yml",
+        "toml",
+        "ini",
+        "cfg",
+        "conf",
+        "properties",
+        // Source and scripts
+        "py",
+        "pyw",
+        "ps1",
+        "psm1",
+        "psd1",
+        "bat",
+        "cmd",
+        "vbs",
+        "sh",
+        "c",
+        "h",
+        "cc",
+        "cpp",
+        "cxx",
+        "hpp",
+        "cs",
+        "rs",
+        "go",
+        "java",
+        "kt",
+        "swift",
+        "js",
+        "mjs",
+        "jsx",
+        "ts",
+        "tsx",
+        "php",
+        "rb",
+        "pl",
+        "lua",
+        "r",
+        "sql",
+        "asm",
+        "s",
+        "vb",
+        "bas",
+        "gradle",
+        "cmake",
+        "mk",
+    ]
+    .contains(&extension)
+}
+
+/// Whether a file named as text holds binary data. `has_zero` covers the whole file, so
+/// that data added after a harmless start is found too.
+pub fn is_binary_as_text(header: &[u8], extension: &str, has_zero: bool) -> bool {
+    has_zero && is_text_extension(extension) && !is_utf16(header)
+}
+
+/// UTF-16 text is full of zero bytes, and starts with a byte order mark
+fn is_utf16(header: &[u8]) -> bool {
+    header.starts_with(b"\xff\xfe") || header.starts_with(b"\xfe\xff")
+}
+
+/// Whether the bytes bear out the extension. Many signatures match ordinary text, so the
+/// extensions they list are trusted to confirm a name but never to contradict it.
+fn check_extension(header: &[u8], extension: &str, signature_agrees: bool) -> &'static str {
+    // An empty file, or a name without an extension, leaves nothing to check
+    if header.is_empty() || extension.is_empty() {
+        return UNVERIFIED;
+    }
+    if let Some(magics) = required_magic(extension) {
+        return if magics.iter().any(|magic| header.starts_with(magic)) {
+            MATCH
+        } else {
+            MISMATCH
+        };
+    }
+    if is_program(header) {
+        return if is_program_extension(extension) {
+            MATCH
+        } else {
+            MISMATCH
+        };
+    }
+    if is_binary_as_text(header, extension, header.contains(&0)) {
+        return MISMATCH;
+    }
+    let is_text = is_text_extension(extension) && (is_utf16(header) || looks_like_text(header));
+    if is_text || signature_agrees {
+        MATCH
+    } else {
+        UNVERIFIED
+    }
+}
+
 /// Picks the longest matching signature, using the extension (lowercase, no dot) to break ties.
 pub fn determine(header: &[u8], extension: &str, signatures: &[Signature]) -> Determination {
     if header.is_empty() {
         return Determination {
             file_type: "Empty file".into(),
             basis: "content",
+            extension_check: UNVERIFIED,
         };
     }
 
@@ -118,6 +292,7 @@ pub fn determine(header: &[u8], extension: &str, signatures: &[Signature]) -> De
             } else {
                 "signature"
             },
+            extension_check: check_extension(header, extension, best_rank.1),
         };
     }
 
@@ -125,11 +300,13 @@ pub fn determine(header: &[u8], extension: &str, signatures: &[Signature]) -> De
         Determination {
             file_type: "Text file".into(),
             basis: "content",
+            extension_check: check_extension(header, extension, false),
         }
     } else {
         Determination {
             file_type: "Unknown".into(),
             basis: "none",
+            extension_check: check_extension(header, extension, false),
         }
     }
 }
@@ -190,5 +367,38 @@ mod tests {
         assert!(!sig.matches(b"ustar000000"));
         assert!(!sig.matches(b"0000000ustar"));
         assert!(!sig.matches(b"us"));
+    }
+
+    #[test]
+    fn disguised_files_are_mismatches() {
+        let program = b"MZ\x90\0\x03\0\0\0\x04\0\0\0";
+        let script = b"#!/bin/sh\nrm -rf /\n";
+        for (header, ext, expected) in [
+            (&program[..], "exe", MATCH),
+            (program, "pdf", MISMATCH),
+            (program, "txt", MISMATCH),
+            (program, "", UNVERIFIED),
+            (script, "pdf", MISMATCH),
+            (script, "jpg", MISMATCH),
+            (script, "sh", MATCH),
+            (script, "rs", MATCH),
+            (script, "dat", UNVERIFIED),
+            (b"caf\xe9 in an older encoding", "c", UNVERIFIED),
+            (b"PK\x03\x04\x14\0\0\0", "docx", MATCH),
+            (b"PK\x03\x04\x14\0\0\0", "png", MISMATCH),
+            (b"", "pdf", UNVERIFIED),
+            (b"\x7fELF\x02\x01\x01\0", "so", MATCH),
+            (b"\x7fELF\x02\x01\x01\0", "1", MATCH),
+            (b"PK\x03\x04\x14\0\0\0", "csv", MISMATCH),
+            (b"<?xml version=\"1.0\"?><svg/>", "docbook", UNVERIFIED),
+            (b"\xff\xfeh\0i\0", "txt", MATCH),
+            (b"MZ is a postcode area", "txt", MATCH),
+        ] {
+            assert_eq!(
+                check(header, ext).extension_check,
+                expected,
+                "{ext}: {header:?}"
+            );
+        }
     }
 }

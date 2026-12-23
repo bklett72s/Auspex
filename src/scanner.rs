@@ -1,7 +1,9 @@
 use crate::archive_interrogater::{self as archives, Entry, ReadSeek};
 use crate::bom::Row;
 use crate::file_hasher::read_contents;
-use crate::file_type_eval::{Determination, Signature, determine};
+use crate::file_type_eval::{
+    Determination, MISMATCH, Signature, UNVERIFIED, determine, is_binary_as_text,
+};
 use crate::folder_walk;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -108,6 +110,7 @@ impl Scanner<'_> {
             path,
             file_type: "Not read".into(),
             type_basis: "none",
+            extension_check: UNVERIFIED,
             archive_depth: depth,
             notes,
             ..Row::default()
@@ -132,7 +135,12 @@ impl Scanner<'_> {
             found = Determination {
                 file_type: kind.name(),
                 basis: "content",
+                ..found
             };
+        }
+
+        if is_binary_as_text(&contents.header, &extension, contents.has_zero) {
+            found.extension_check = MISMATCH;
         }
 
         let index = self.rows.len();
@@ -142,6 +150,7 @@ impl Scanner<'_> {
             file_type: found.file_type,
             extension: dotted(&extension),
             type_basis: found.basis,
+            extension_check: found.extension_check,
             sha256: contents.sha256,
             archive_depth: depth,
             notes: String::new(),

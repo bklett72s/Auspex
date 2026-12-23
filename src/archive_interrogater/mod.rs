@@ -20,6 +20,8 @@ pub enum ArchiveKind {
     Bzip2,
     Xz,
     Zstd,
+    /// The container of .doc, .xls, .ppt, .msg, .msi and password-protected Office files
+    Ole2,
     /// Recognised, but there is no reader for it
     Unsupported(&'static str),
 }
@@ -34,6 +36,7 @@ impl ArchiveKind {
             ArchiveKind::Bzip2 => "BZIP2 compressed file".into(),
             ArchiveKind::Xz => "XZ compressed file".into(),
             ArchiveKind::Zstd => "Zstandard compressed file".into(),
+            ArchiveKind::Ole2 => "OLE2 compound file".into(),
             ArchiveKind::Unsupported(name) => format!("{name} archive"),
         }
     }
@@ -66,6 +69,8 @@ pub fn detect(header: &[u8]) -> Option<ArchiveKind> {
         Some(Xz)
     } else if starts(b"\x28\xb5\x2f\xfd") {
         Some(Zstd)
+    } else if starts(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
+        Some(Ole2)
     } else if starts(b"Rar!\x1a\x07") {
         Some(Unsupported("RAR"))
     } else if starts(b"MSCF\0\0\0\0") {
@@ -130,6 +135,7 @@ pub fn for_each_entry(
         ArchiveKind::Bzip2 => single(&mut MultiBzDecoder::new(data)),
         ArchiveKind::Xz => single(&mut XzReader::new_mem_limit(data, true, XZ_MEMORY_LIMIT_KB)),
         ArchiveKind::Zstd => single(&mut ZstdReader::Between(data)),
+        ArchiveKind::Ole2 => read_ole2(data, visit),
         ArchiveKind::Unsupported(name) => Err(format!("{name} archives are not supported")),
     }
 }
@@ -330,6 +336,54 @@ fn read_tar(
         }
     }
     Ok(())
+}
+
+/// Lists the streams of an OLE2 compound file, which works like a small file system.
+fn read_ole2(
+    data: &mut dyn ReadSeek,
+    visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
+) -> Result<(), String> {
+    let mut file = cfb::CompoundFile::open(data).map_err(|e| e.to_string())?;
+    let streams: Vec<_> = file
+        .walk()
+        .filter(|entry| entry.is_stream())
+        .map(|entry| entry.path().to_path_buf())
+        .collect();
+    // A password-protected .docx, .xlsx or .pptx is stored this way
+    let encrypted = streams
+        .iter()
+        .any(|path| path.ends_with("EncryptedPackage"));
+    for path in streams {
+        let name = stream_name(&path.to_string_lossy());
+        let flow = match file.open_stream(&path) {
+            Ok(mut stream) => visit(name, Entry::File(&mut stream)),
+            Err(e) => visit(
+                name,
+                Entry::Unreadable(format!("Could not be unpacked: {e}")),
+            ),
+        };
+        if flow.is_break() {
+            return Ok(());
+        }
+    }
+    if encrypted {
+        return Err("the document is password-protected".into());
+    }
+    Ok(())
+}
+
+/// Some stream names start with a control character, which is shown as its number: `[5]`.
+fn stream_name(path: &str) -> String {
+    path.trim_start_matches(['/', '\\'])
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                format!("[{}]", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// The name of the single file inside a .gz, .bz2, .xz or .zst.

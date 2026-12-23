@@ -11,6 +11,8 @@ pub struct Row {
     pub size_bytes: Option<u64>,
     pub file_type: String,
     pub extension: String,
+    /// Whether the contents bear out the extension
+    pub extension_check: &'static str,
     pub type_basis: &'static str,
     pub sha256: String,
     /// How many archives this file is inside
