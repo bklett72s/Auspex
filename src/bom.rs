@@ -1,0 +1,53 @@
+use serde::Serialize;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// One line of the Bill of Materials.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Row {
+    /// Files inside archives look like `outer.zip!/folder/inner.tar!/file.txt`
+    pub path: String,
+    pub size_bytes: Option<u64>,
+    pub file_type: String,
+    pub extension: String,
+    pub type_basis: &'static str,
+    pub sha256: String,
+    /// How many archives this file is inside
+    pub archive_depth: usize,
+    /// Anything that kept this entry from being fully read
+    pub notes: String,
+}
+
+/// Checks the destination before a long scan, creating the folder if needed.
+pub fn prepare_destination(folder: &Path) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    tempfile::tempfile_in(folder).map(drop)
+}
+
+/// Writes the BOM as a new CSV file in `folder` and returns its path. Never overwrites.
+pub fn write(folder: &Path, rows: &[Row]) -> io::Result<PathBuf> {
+    fs::create_dir_all(folder)?;
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let mut attempt = 1;
+    let (path, file) = loop {
+        let suffix = if attempt == 1 {
+            String::new()
+        } else {
+            format!("_{attempt}")
+        };
+        let path = folder.join(format!("bom_{stamp}{suffix}.csv"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => break (path, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
+
+    let mut writer = csv::Writer::from_writer(file);
+    for row in rows {
+        writer.serialize(row)?;
+    }
+    writer.flush()?;
+    Ok(path)
+}

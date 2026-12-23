@@ -1,1 +1,50 @@
 /target
+
+# Session notes
+HANDOFF.md
+
+# Env files
+.env
+.env.*
+!.env.example
+.envrc
+
+# Keys and certs
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+
+# Credentials
+credentials.json
+*credentials*.json
+service-account*.json
+client_secret*.json
+token.json
+secrets.*
+secrets/
+.secrets/
+
+# Tool configs
+.aws/
+.gcloud/
+.azure/
+.kube/
+kubeconfig
+.netrc
+.npmrc
+.pypirc
+.docker/config.json
+
+# Infrastructure
+*.tfstate*
+*.tfvars
+.terraform/
+.vault_pass*
+
+# Claude
+.claude/settings.local.json

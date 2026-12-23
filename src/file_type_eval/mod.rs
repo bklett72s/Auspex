@@ -1,92 +1,194 @@
-use crate::mbits;
-use std::io::{Result, self};
-use std::path::Path;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3_ffi::c_str;
 
+/// How much of the start of a file is needed to test the signatures. The furthest
+/// signature in the DROID file starts at offset 103,252.
+pub const HEADER_LEN: usize = 128 * 1024;
 
-// GOING TO NEED TO INCLUDE LOGIC TO REDUCE MULTIPLE MATCHES, MABYE COMPARE MATCHES TO EXTENTIONS IN DATA FILE kinda fixed with lowercase
-// Coordination function with main.rs
-pub fn file_bridge(path: &str, mbits_key: Vec<mbits>) -> Result<String> {
-    let fbits: String = read_bytes(path)?.iter().map(|b| format!("{:02x}", b)).collect();
+/// Signatures shorter than this match far too many files by chance, so they only
+/// count when the file extension agrees.
+const MIN_TRUSTED_LEN: usize = 3;
 
-    let determination: String = match_probability(fbits, path, mbits_key)?;
-
-    //println!("{:?}", fbits);
-
-    Ok(determination)
+#[derive(Debug, Clone)]
+pub struct Signature {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub extensions: Vec<String>,
+    pub min_offset: usize,
+    pub max_offset: usize,
 }
 
-// Function to read the first 16 bytes of a file and return them as a vector of bytes
-fn read_bytes(tgt: &str) -> io::Result<Vec<u8>> {
-    //println!("Evaluating file type for path: {}", tgt);
+/// A file's type, and what that conclusion is based on.
+#[derive(Debug, PartialEq)]
+pub struct Determination {
+    pub file_type: String,
+    pub basis: &'static str,
+}
 
-    let path = Path::new(tgt);
-    let mut buff_return: Vec<u8> = Vec::new();
-    if path.is_file() {
-        let mut file = std::fs::File::open(&path)?;
-        let mut buffer: [u8; 16] = [0u8; 16]; // enough for most signatures
-        let bytes_read: usize = std::io::Read::read(&mut file, &mut buffer)?;
-        // Display bytes, 
-        //println!(
-            //"{} -> {:x?}",
-            //path.display(),
-            //&buffer[..bytes_read]
-        //);
-        buff_return = buffer.to_vec()
+/// Reads the signatures from the National Archives XML file. The script and the XML are
+/// both compiled in, so this works from any working directory.
+pub fn load_signatures() -> PyResult<Vec<Signature>> {
+    Python::attach(|py| {
+        let script = c_str!(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/python_scripts/magic_bit_scraper.py"
+        )));
+        let xml = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/data/DROID_SignatureFile_V122.xml"
+        ));
+
+        let result =
+            PyModule::from_code(py, script, c"magic_bit_scraper.py", c"magic_bit_scraper")?
+                .getattr("extract_magic_bit_data")?
+                .call1((PyBytes::new(py, xml),))?;
+
+        let mut signatures = Vec::new();
+        for item in result.cast::<PyList>()?.iter() {
+            let dict = item.cast::<PyDict>()?;
+            let field = |key: &str| dict.as_any().get_item(key);
+            let hex_bytes: String = field("Signature")?.extract()?;
+            signatures.push(Signature {
+                name: field("Name")?.extract()?,
+                bytes: hex::decode(&hex_bytes)
+                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
+                extensions: field("Extensions")?.extract()?,
+                min_offset: field("MinOffset")?.extract()?,
+                max_offset: field("MaxOffset")?.extract()?,
+            });
+        }
+        Ok(signatures)
+    })
+}
+
+impl Signature {
+    fn matches(&self, header: &[u8]) -> bool {
+        let last_start = match header.len().checked_sub(self.bytes.len()) {
+            Some(n) => n.min(self.max_offset),
+            None => return false,
+        };
+        self.min_offset <= last_start
+            && header[self.min_offset..last_start + self.bytes.len()]
+                .windows(self.bytes.len())
+                .any(|w| w == self.bytes)
     }
 
-    Ok(buff_return) // Return buffer
+    fn counts(&self, ext_agrees: bool) -> bool {
+        // A run of zeros appears at the start of all sorts of files, so it proves nothing
+        let blank = self.bytes.iter().all(|b| *b == 0);
+        !blank && (ext_agrees || self.bytes.len() >= MIN_TRUSTED_LEN)
+    }
 }
 
-// Function to determine potential matches
-fn match_probability(fbits: String, path: &str, mbits_key: Vec<mbits>) -> io::Result<String> {
-    let mut pot_matches: Vec<String>    = Vec::new();
-    let mut match_counter: usize        = 0;
-    let mut determination: String       = "Unknown Potential Text File".to_string();
-    let mut confidence: f32             = 0.0;
-    let mut confidence_string: String   = String::new();
-
-    if Path::new(path).is_file() && fbits != ""{
-        for bits_type in mbits_key {
-            let temp_bits: String       = bits_type.Signature.unwrap().clone();
-            let temp_bits_len: usize    = temp_bits.len();
-
-            let fbit_trunc  = &fbits[..temp_bits_len.min(fbits.len())];
-
-            if temp_bits.to_lowercase() == fbit_trunc.to_lowercase() {
-                let file_match_name: String = bits_type.Name;
-                let file_match_ext: String = bits_type.Extension.unwrap_or("0".into());
-                confidence = (fbit_trunc.len() as f32 / fbits.len() as f32) * 100.0;
-
-                pot_matches.push(format!("{}, {}, {:.2}%", file_match_name, file_match_ext, confidence));
-            }
-        }
-        for match_str in &pot_matches {
-            let match_counter_temp: usize = count_matches(match_str.to_string(), pot_matches.clone())?;
-
-            if match_counter_temp > match_counter {
-                match_counter = match_counter_temp;
-                determination = match_str.to_string();
-            }
-            else if match_counter_temp == match_counter && match_counter != 0 {
-                determination = format!("{} // {}", determination, match_str);
-
-            }
-            else if match_counter == 0 {
-                determination = match_str.to_string();
-            }
-            
-        }
-        println!("File: {}", path);
-        println!("Determination: {}", determination);
+/// Picks the longest matching signature, using the extension (lowercase, no dot) to break ties.
+pub fn determine(header: &[u8], extension: &str, signatures: &[Signature]) -> Determination {
+    if header.is_empty() {
+        return Determination {
+            file_type: "Empty file".into(),
+            basis: "content",
+        };
     }
 
-    Ok(determination.to_string())
+    let mut best: Vec<(&Signature, bool)> = Vec::new();
+    let mut best_rank = (0, false);
+    for sig in signatures.iter().filter(|s| s.matches(header)) {
+        let ext_agrees = sig.extensions.iter().any(|e| e == extension);
+        if !sig.counts(ext_agrees) {
+            continue;
+        }
+        let rank = (sig.bytes.len(), ext_agrees);
+        if rank > best_rank {
+            best.clear();
+            best_rank = rank;
+        }
+        if rank == best_rank {
+            best.push((sig, ext_agrees));
+        }
+    }
+
+    if !best.is_empty() {
+        let mut names: Vec<&str> = best.iter().map(|(s, _)| s.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        return Determination {
+            file_type: names.join(" // "),
+            basis: if best_rank.1 {
+                "signature + extension"
+            } else {
+                "signature"
+            },
+        };
+    }
+
+    if looks_like_text(header) {
+        Determination {
+            file_type: "Text file".into(),
+            basis: "content",
+        }
+    } else {
+        Determination {
+            file_type: "Unknown".into(),
+            basis: "none",
+        }
+    }
 }
 
-fn count_matches(search_string: String, pot_matches: Vec<String>) -> Result<usize> {
-    let count = pot_matches
-        .iter()
-        .filter(|&x| *x == search_string)
-        .count();
-    Ok(count)
+fn looks_like_text(header: &[u8]) -> bool {
+    let valid_utf8 = match std::str::from_utf8(header) {
+        Ok(_) => true,
+        // A character cut in half by the end of the header is fine
+        Err(e) => e.error_len().is_none(),
+    };
+    valid_utf8 && !header.contains(&0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(header: &[u8], ext: &str) -> Determination {
+        determine(header, ext, &load_signatures().unwrap())
+    }
+
+    #[test]
+    fn longest_signature_wins() {
+        let d = check(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj", "pdf");
+        assert!(d.file_type.contains("PDF 1.7"), "{d:?}");
+        assert!(!d.file_type.contains("PDF/A"), "{d:?}");
+    }
+
+    #[test]
+    fn extension_breaks_ties() {
+        let zip = b"PK\x03\x04\x14\0\0\0\x08\0\0\0\0\0\0\0";
+        assert_eq!(check(zip, "zip").file_type, "ZIP Format");
+        assert_eq!(check(zip, "jar").file_type, "Java Archive Format");
+        assert_eq!(check(zip, "zip").basis, "signature + extension");
+    }
+
+    #[test]
+    fn empty_zero_and_text_files_are_not_misidentified() {
+        assert_eq!(check(b"", "db").file_type, "Empty file");
+        assert_eq!(check(&[0; 64], "bin").file_type, "Unknown");
+        assert_eq!(
+            check("héllo wörld".as_bytes(), "txt").file_type,
+            "Text file"
+        );
+    }
+
+    #[test]
+    fn offset_signatures_match_only_at_their_offset() {
+        let sig = Signature {
+            name: "X".into(),
+            bytes: b"ustar".to_vec(),
+            extensions: vec![],
+            min_offset: 4,
+            max_offset: 6,
+        };
+        assert!(sig.matches(b"0000ustar"));
+        assert!(sig.matches(b"000000ustar"));
+        assert!(!sig.matches(b"ustar000000"));
+        assert!(!sig.matches(b"0000000ustar"));
+        assert!(!sig.matches(b"us"));
+    }
 }

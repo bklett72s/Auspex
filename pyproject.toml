@@ -1,0 +1,12 @@
+# Lint, format and type-check settings for python_scripts/
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ANN", "SIM"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+files = ["python_scripts"]

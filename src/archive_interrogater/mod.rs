@@ -1,20 +1,279 @@
-use tempfile::tempdir;
-use std::path::Path;
+use bzip2::read::MultiBzDecoder;
+use flate2::read::MultiGzDecoder;
+use lzma_rust2::XzReader;
+use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 
-fn zip_interrogater(temp_path: &Path, zip_path: &str) -> Result<(), Box<dyn std::error::Error>> {
-    // Placeholder for the actual zip interrogation logic
-    println!("Interrogating ZIP file in temporary directory: {:?}", temp_path);
+/// Refuse XZ streams that ask for more decoder memory than this (in KiB).
+const XZ_MEMORY_LIMIT_KB: u32 = 1024 * 1024;
+
+pub trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ArchiveKind {
+    Zip,
+    SevenZip,
+    Tar,
+    Gzip,
+    Bzip2,
+    Xz,
+    Zstd,
+    /// Recognised, but there is no reader for it
+    Unsupported(&'static str),
+}
+
+impl ArchiveKind {
+    pub fn name(self) -> String {
+        match self {
+            ArchiveKind::Zip => "ZIP archive".into(),
+            ArchiveKind::SevenZip => "7-Zip archive".into(),
+            ArchiveKind::Tar => "TAR archive".into(),
+            ArchiveKind::Gzip => "GZIP compressed file".into(),
+            ArchiveKind::Bzip2 => "BZIP2 compressed file".into(),
+            ArchiveKind::Xz => "XZ compressed file".into(),
+            ArchiveKind::Zstd => "Zstandard compressed file".into(),
+            ArchiveKind::Unsupported(name) => format!("{name} archive"),
+        }
+    }
+}
+
+/// One thing inside an archive.
+pub enum Entry<'a> {
+    File(&'a mut dyn Read),
+    /// Listed in the archive but without readable contents, and why
+    Unreadable(String),
+}
+
+/// Recognises an archive by its contents, so a misleading file name doesn't matter.
+pub fn detect(header: &[u8]) -> Option<ArchiveKind> {
+    use ArchiveKind::*;
+    let starts = |magic: &[u8]| header.starts_with(magic);
+
+    if starts(b"PK\x03\x04") || starts(b"PK\x05\x06") || starts(b"PK\x07\x08PK\x03\x04") {
+        Some(Zip)
+    } else if starts(b"7z\xbc\xaf\x27\x1c") {
+        Some(SevenZip)
+    } else if starts(b"\x1f\x8b\x08") {
+        Some(Gzip)
+    } else if starts(b"BZh")
+        && (header.get(4..10) == Some(b"1AY&SY")
+            || header.get(4..10) == Some(b"\x17\x72\x45\x38\x50\x90"))
+    {
+        Some(Bzip2)
+    } else if starts(b"\xfd7zXZ\0") {
+        Some(Xz)
+    } else if starts(b"\x28\xb5\x2f\xfd") {
+        Some(Zstd)
+    } else if starts(b"Rar!\x1a\x07") {
+        Some(Unsupported("RAR"))
+    } else if starts(b"MSCF\0\0\0\0") {
+        Some(Unsupported("CAB"))
+    } else if starts(b"\x04\x22\x4d\x18") {
+        Some(Unsupported("LZ4"))
+    } else if starts(b"\xed\xab\xee\xdb") {
+        Some(Unsupported("RPM"))
+    } else if starts(b"!<arch>\n") {
+        Some(Unsupported("AR/DEB"))
+    } else if header.get(32769..32774) == Some(b"CD001") {
+        Some(Unsupported("ISO"))
+    } else if is_tar(header) {
+        Some(Tar)
+    } else {
+        None
+    }
+}
+
+/// Checks the header checksum, which also catches old tar files that have no magic number.
+fn is_tar(header: &[u8]) -> bool {
+    let Some(block) = header.get(..512) else {
+        return false;
+    };
+    let stored = std::str::from_utf8(&block[148..156])
+        .ok()
+        .map(|s| s.trim_matches(|c| c == ' ' || c == '\0'))
+        .and_then(|s| u32::from_str_radix(s, 8).ok());
+    let actual: u32 = block
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if (148..156).contains(&i) {
+                32
+            } else {
+                u32::from(*b)
+            }
+        })
+        .sum();
+    block[0] != 0 && stored == Some(actual)
+}
+
+/// Calls `visit` with the name and contents of everything in the archive except folders.
+/// `visit` can return `Break` to stop early. An `Err` means the listing is incomplete.
+pub fn for_each_entry(
+    kind: ArchiveKind,
+    data: &mut dyn ReadSeek,
+    archive_name: &str,
+    visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
+) -> Result<(), String> {
+    data.rewind().map_err(|e| e.to_string())?;
+    let mut single = |stream: &mut dyn Read| {
+        let _ = visit(decompressed_name(archive_name), Entry::File(stream));
+        Ok(())
+    };
+
+    match kind {
+        ArchiveKind::Zip => read_zip(data, visit),
+        ArchiveKind::SevenZip => read_7z(data, visit),
+        ArchiveKind::Tar => read_tar(data, visit),
+        ArchiveKind::Gzip => single(&mut MultiGzDecoder::new(data)),
+        ArchiveKind::Bzip2 => single(&mut MultiBzDecoder::new(data)),
+        ArchiveKind::Xz => single(&mut XzReader::new_mem_limit(data, true, XZ_MEMORY_LIMIT_KB)),
+        ArchiveKind::Zstd => single(&mut ZstdReader::Between(data)),
+        ArchiveKind::Unsupported(name) => Err(format!("{name} archives are not supported")),
+    }
+}
+
+fn read_zip(
+    data: &mut dyn ReadSeek,
+    visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
+) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(data).map_err(|e| e.to_string())?;
+    for i in 0..archive.len() {
+        let name = match archive.name_for_index(i) {
+            Some(Ok(name)) => name.into_owned(),
+            _ => format!("(unreadable name, entry {i})"),
+        };
+        let flow = match archive.by_index(i) {
+            Ok(file) if file.is_dir() => ControlFlow::Continue(()),
+            Ok(mut file) if file.is_symlink() => {
+                let mut target = String::new();
+                let _ = (&mut file).take(4096).read_to_string(&mut target);
+                visit(
+                    name,
+                    Entry::Unreadable(format!("Symbolic link to {target}")),
+                )
+            }
+            Ok(mut file) => visit(name, Entry::File(&mut file)),
+            Err(e) => visit(
+                name,
+                Entry::Unreadable(format!("Could not be unpacked: {e}")),
+            ),
+        };
+        if flow.is_break() {
+            break;
+        }
+    }
     Ok(())
 }
 
-// Coordination function with main.rs
-pub fn zip_interrogater_bridge(file_path: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempdir()?;
-    let temp_path = temp_dir.path();
+fn read_7z(
+    data: &mut dyn ReadSeek,
+    visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
+) -> Result<(), String> {
+    let mut archive = sevenz_rust2::ArchiveReader::new(data, sevenz_rust2::Password::empty())
+        .map_err(|e| e.to_string())?;
+    archive
+        .for_each_entries(|entry, stream| {
+            if entry.is_directory() {
+                return Ok(true);
+            }
+            Ok(visit(entry.name().to_string(), Entry::File(stream)).is_continue())
+        })
+        .map_err(|e| e.to_string())
+}
 
-    // Call the zip_interrogater function with the temporary directory path
-    zip_interrogater(temp_path, file_path)?;
-
+fn read_tar(
+    data: &mut dyn ReadSeek,
+    visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
+) -> Result<(), String> {
+    let mut archive = tar::Archive::new(data);
+    for entry in archive.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let kind = entry.header().entry_type();
+        let flow = if kind.is_dir() {
+            ControlFlow::Continue(())
+        } else if kind.is_symlink() || kind.is_hard_link() {
+            let target = entry.link_name_bytes().unwrap_or_default();
+            let note = format!("Link to {}", String::from_utf8_lossy(&target));
+            visit(name, Entry::Unreadable(note))
+        } else if kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse() {
+            visit(name, Entry::File(&mut entry))
+        } else {
+            visit(
+                name,
+                Entry::Unreadable("Special file (pipe or device)".into()),
+            )
+        };
+        if flow.is_break() {
+            break;
+        }
+    }
     Ok(())
 }
 
+/// The name of the single file inside a .gz, .bz2, .xz or .zst.
+fn decompressed_name(archive_name: &str) -> String {
+    let base = archive_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(archive_name);
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => match ext.to_lowercase().as_str() {
+            "gz" | "bz2" | "xz" | "zst" => stem.to_string(),
+            "tgz" | "tbz" | "tbz2" | "txz" | "tzst" => format!("{stem}.tar"),
+            _ => format!("{base} (decompressed)"),
+        },
+        _ => format!("{base} (decompressed)"),
+    }
+}
+
+/// Reads every frame of a Zstandard file. `StreamingDecoder` stops after the first, which
+/// would silently leave out the rest of the contents.
+enum ZstdReader<'a> {
+    Between(&'a mut dyn ReadSeek),
+    InFrame(Box<StreamingDecoder<&'a mut dyn ReadSeek, FrameDecoder>>),
+    Done,
+}
+
+impl Read for ZstdReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match std::mem::replace(self, ZstdReader::Done) {
+                ZstdReader::Done => return Ok(0),
+                ZstdReader::InFrame(mut decoder) => {
+                    let n = decoder.read(buf)?;
+                    if n > 0 {
+                        *self = ZstdReader::InFrame(decoder);
+                        return Ok(n);
+                    }
+                    *self = ZstdReader::Between(decoder.into_inner());
+                }
+                ZstdReader::Between(data) => {
+                    let mut magic = Vec::new();
+                    Read::take(&mut *data, 4).read_to_end(&mut magic)?;
+                    if magic.is_empty() {
+                        return Ok(0);
+                    }
+                    if magic.len() == 4 && magic[0] & 0xf0 == 0x50 && magic[1..] == *b"\x2a\x4d\x18"
+                    {
+                        // Skippable frame: a length, then that many bytes of metadata
+                        let mut len = [0; 4];
+                        data.read_exact(&mut len)?;
+                        data.seek(SeekFrom::Current(i64::from(u32::from_le_bytes(len))))?;
+                        *self = ZstdReader::Between(data);
+                    } else {
+                        data.seek(SeekFrom::Current(-(magic.len() as i64)))?;
+                        let decoder = StreamingDecoder::new(data)
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                        *self = ZstdReader::InFrame(Box::new(decoder));
+                    }
+                }
+            }
+        }
+    }
+}

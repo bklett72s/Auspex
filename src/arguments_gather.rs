@@ -1,13 +1,33 @@
+use crate::scanner::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_UNPACKED_GB};
 use clap::Parser;
+use std::path::PathBuf;
 
+/// Lists every file in a folder, including files inside nested archives, as a CSV Bill of
+/// Materials. Run without arguments to open the window.
 #[derive(Parser)]
-#[command(author, version, about, long_about = None)]
+#[command(author, version, about)]
 pub struct Args {
-    // Directory for scanning
-    #[arg(short, long, default_value = "None")]
-    pub directory: String,
+    /// Folders, files or archives to scan
+    #[arg(short, long, num_args = 1.., requires = "output")]
+    pub directory: Vec<PathBuf>,
 
-    // Directory for output file
-    #[arg(short, long, default_value = "None")]
-    pub output: String,
+    /// Folder to write the BOM to
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// How many archives deep to look
+    #[arg(long, default_value_t = DEFAULT_MAX_DEPTH, value_parser = parse_depth)]
+    pub max_depth: usize,
+
+    /// Stop unpacking archives after this many GB in total
+    #[arg(long, default_value_t = DEFAULT_MAX_UNPACKED_GB, value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+    pub max_unpacked_gb: u64,
+}
+
+// Capped because each level uses some of the scanning thread's stack
+fn parse_depth(value: &str) -> Result<usize, String> {
+    match value.parse() {
+        Ok(n) if n <= 100 => Ok(n),
+        _ => Err("must be a number from 0 to 100".into()),
+    }
 }

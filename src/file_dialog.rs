@@ -1,23 +1,24 @@
 use rfd::FileDialog; // File Browser Window
-use std::env;
-use std::path::{PathBuf};
+use std::path::PathBuf;
 
-// File browser window for target directory
-pub fn tgt_browser() -> String {
-    let current_dir = env::current_dir().unwrap();
-    let file = FileDialog::new()
-        .set_title("Select Target Directory")
-        .set_directory(&current_dir)
-        .pick_folder();
-    return file.unwrap_or(PathBuf::from("None")).to_str().unwrap().to_string();
+// Each returns nothing if the user cancels
+
+pub fn pick_files() -> Vec<PathBuf> {
+    FileDialog::new()
+        .set_title("Select files or archives to scan")
+        .pick_files()
+        .unwrap_or_default()
 }
 
-// File browser window for output directory
-pub fn out_browser() -> String {
-    let current_dir = env::current_dir().unwrap();
-    let file = FileDialog::new()
-        .set_title("Select Output Directory")
-        .set_directory(&current_dir)
-        .pick_folder();
-    return file.unwrap_or(PathBuf::from("None")).to_str().unwrap().to_string();
+pub fn pick_folders() -> Vec<PathBuf> {
+    FileDialog::new()
+        .set_title("Select folders to scan")
+        .pick_folders()
+        .unwrap_or_default()
+}
+
+pub fn pick_destination() -> Option<PathBuf> {
+    FileDialog::new()
+        .set_title("Select where to save the BOM")
+        .pick_folder()
 }
