@@ -4,8 +4,8 @@ use crate::scanner::{
 use clap::Parser;
 use std::path::PathBuf;
 
-/// Lists every file in a folder, including files inside nested archives, as a CSV Bill of
-/// Materials. Run without arguments to open the window.
+/// Lists every file in a folder, including files inside nested archives, as a CSV Software
+/// Bill of Materials. Run without arguments to open the window.
 #[derive(Parser)]
 #[command(author, version, about)]
 pub struct Args {

@@ -1,6 +1,7 @@
 //! Reads Zstandard files made of several frames.
 
 use super::ReadSeek;
+use crate::magic::is_skippable_frame;
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 use std::io::{self, Read, SeekFrom};
 
@@ -34,8 +35,7 @@ impl Read for ZstdReader<'_> {
                     if magic.is_empty() {
                         return Ok(0);
                     }
-                    if magic.len() == 4 && magic[0] & 0xf0 == 0x50 && magic[1..] == *b"\x2a\x4d\x18"
-                    {
+                    if is_skippable_frame(&magic) {
                         // Skippable frame: a length, then that many bytes of metadata
                         let mut len = [0; 4];
                         data.read_exact(&mut len)?;

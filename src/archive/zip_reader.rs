@@ -35,6 +35,9 @@ const DESCRIPTOR_LENS: [u64; 4] = [12, 16, 20, 24];
 /// A 32-bit field holding this has its real value in the ZIP64 extra field
 const SATURATED: u64 = 0xffff_ffff;
 
+const FOLDER_HOLDS_DATA: &str = "a folder entry holds data";
+/// The extra field that gives a name in UTF-8
+const UNICODE_PATH_ID: u64 = 0x7075;
 const SIZES_DISAGREE: &str = "the directory and an entry disagree about its size";
 
 /// Ends the block that signed Android packages keep before the central directory
@@ -162,11 +165,16 @@ fn number(bytes: &[u8], at: usize, len: usize) -> u64 {
 
 /// The data of the ZIP64 extra field, if `extra` holds one.
 fn zip64_field(extra: &[u8]) -> Option<&[u8]> {
+    extra_field(extra, 1)
+}
+
+/// The data of the extra field numbered `wanted`, if `extra` holds one.
+fn extra_field(extra: &[u8], wanted: u64) -> Option<&[u8]> {
     let mut at = 0;
     while at + 4 <= extra.len() {
         let (id, len) = (number(extra, at, 2), number(extra, at + 2, 2) as usize);
         let field = extra.get(at + 4..at + 4 + len)?;
-        if id == 1 {
+        if id == wanted {
             return Some(field);
         }
         at += 4 + len;
@@ -230,6 +238,24 @@ fn read_local_header(data: &mut dyn ReadSeek, start: u64) -> Option<LocalHeader>
     })
 }
 
+/// Whether an Info-ZIP Unicode Path field renames the entry. These are there to spell out
+/// names that the older encoding cannot, so one that changes a plain name is odd.
+fn has_other_name(name: &[u8], extra: &[u8]) -> bool {
+    let Some(field) = extra_field(extra, UNICODE_PATH_ID) else {
+        return false;
+    };
+    // A version, then the checksum of the name that it replaces
+    let (Some(header), Some(other)) = (field.get(..5), field.get(5..)) else {
+        return false;
+    };
+    let mut checksum = Crc::new();
+    checksum.update(name);
+    let applies = number(header, 1, 4) == u64::from(checksum.sum());
+    // Tools put `?` or `_` in the plain name for what it cannot spell
+    let plain = name.is_ascii() && !name.iter().any(|b| b"?_".contains(b));
+    applies && other != name && (other.is_ascii() || plain)
+}
+
 /// Finds where the entry of one directory record lies, noting anything odd about it.
 fn entry_span(
     data: &mut dyn ReadSeek,
@@ -252,7 +278,10 @@ fn entry_span(
     let is_folder = record[..name_end].ends_with(b"/");
     // An empty deflate stream is two bytes long
     if is_folder && packed > 2 {
-        problems.push("a folder entry holds data".into());
+        problems.push(FOLDER_HOLDS_DATA.into());
+    }
+    if has_other_name(&record[RECORD_LEN..name_end], &record[name_end..]) {
+        problems.push("an entry has a second name, which some tools use instead".into());
     }
 
     // A tool reading from the front goes by the local header, and would unpack otherwise
@@ -496,10 +525,20 @@ fn visit_entry<R: Read + Seek>(
         Some(Ok(name)) => name.into_owned(),
         _ => format!("(unreadable name, entry {i})"),
     };
+    // A folder is only left out if it is empty. The library takes a name ending in `\`, or a
+    // second name in an extra field, for a folder too.
+    let mut deflated = false;
+    if let Ok(file) = archive.by_index_raw(i) {
+        if file.is_dir() {
+            // An empty deflate stream is two bytes long
+            if file.size() == 0 && file.compressed_size() <= 2 {
+                return ControlFlow::Continue(());
+            }
+            problems.push(FOLDER_HOLDS_DATA.into());
+        }
+        deflated = !file.encrypted() && file.compression() == CompressionMethod::Deflated;
+    }
     // Deflated entries are unpacked here rather than by the library, to check their length
-    let deflated = archive.by_index_raw(i).is_ok_and(|file| {
-        !file.is_dir() && !file.encrypted() && file.compression() == CompressionMethod::Deflated
-    });
     if deflated && let Ok(file) = archive.by_index_raw(i) {
         let is_link = file.is_symlink();
         let (expected_checksum, packed) = (file.crc32(), file.compressed_size());
@@ -517,7 +556,6 @@ fn visit_entry<R: Read + Seek>(
         return flow;
     }
     match archive.by_index(i) {
-        Ok(file) if file.is_dir() => ControlFlow::Continue(()),
         Ok(mut file) => {
             let is_link = file.is_symlink();
             visit(name, contents_entry(&mut file, is_link))
@@ -539,11 +577,11 @@ fn read_by_record(
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> Result<(), String> {
     let mut position = directory_start;
-    let mut number = 0;
+    let mut count = 0;
     // A record that cannot be read ends the list; `check_layout` has already noted it
     while let Ok(Some(record)) = read_record(data, position) {
         position += record.len() as u64;
-        number += 1;
+        count += 1;
         let view = OneEntryZip {
             tail: directory_tail(record, directory_start, offset),
             data: &mut *data,
@@ -553,7 +591,7 @@ fn read_by_record(
         let flow = match zip::ZipArchive::new(view) {
             Ok(mut archive) => visit_entry(&mut archive, 0, problems, visit),
             Err(e) => visit(
-                format!("(unreadable record {number})"),
+                format!("(unreadable record {count})"),
                 Entry::Unreadable(format!("Could not be unpacked: {e}")),
             ),
         };

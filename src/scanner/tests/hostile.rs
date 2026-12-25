@@ -390,7 +390,7 @@ fn names_cannot_split_a_column_or_hide_their_extension() {
 
     let out = tempfile::tempdir().unwrap();
     let csv = std::fs::read_to_string(crate::bom::write(out.path(), &rows).unwrap()).unwrap();
-    assert!(csv.contains("\"a.zip!/a;=1+1;b.txt\","), "{csv}");
+    assert!(csv.contains("a.zip!/a\\u{3b}=1+1;b.txt\","), "{csv}");
 }
 
 #[test]
@@ -579,6 +579,120 @@ fn a_link_that_is_not_a_path_keeps_its_mismatch() {
     assert_eq!(
         rows[1].extension_check,
         ExtensionCheck::Mismatch,
+        "{rows:?}"
+    );
+}
+
+/// A TAR with one entry of the given type that holds `data`.
+fn tar_entry(kind: tar::EntryType, name: &str, data: &[u8]) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_size(data.len() as u64);
+    let mut b = tar::Builder::new(Vec::new());
+    b.append_data(&mut header, name, data).unwrap();
+    b.into_inner().unwrap()
+}
+
+#[test]
+fn entries_hidden_in_the_data_of_a_folder_or_link_are_listed() {
+    let hidden = tar_of(&[("hidden.exe", PAYLOAD)]);
+    for kind in [
+        tar::EntryType::Directory,
+        tar::EntryType::Symlink,
+        tar::EntryType::Link,
+        tar::EntryType::Fifo,
+        tar::EntryType::Regular,
+    ] {
+        let name = if kind.is_file() { "d/" } else { "d" };
+        let data = tar_entry(kind, name, &hidden);
+        let rows = scan_with("a.tar", &data, Limits::default());
+        assert!(rows[0].notes.contains("holds data"), "{kind:?}: {rows:?}");
+        assert!(
+            rows.iter().any(|r| r.path.ends_with("!/hidden.exe")),
+            "{kind:?}: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pax_sparse_file_is_noted_under_its_real_name() {
+    let mut b = tar::Builder::new(Vec::new());
+    b.append_pax_extensions([
+        ("GNU.sparse.major", &b"1"[..]),
+        ("GNU.sparse.name", &b"real.bin"[..]),
+    ])
+    .unwrap();
+    let mut header = tar::Header::new_ustar();
+    header.set_size(5);
+    b.append_data(&mut header, "GNUSparseFile.0/real.bin", &b"hello"[..])
+        .unwrap();
+    let rows = scan_with("a.tar", &b.into_inner().unwrap(), Limits::default());
+    assert_eq!(paths(&rows), ["a.tar", "a.tar!/real.bin"]);
+    assert!(rows[0].notes.contains("sparse"), "{rows:?}");
+}
+
+#[test]
+fn a_zip_entry_named_like_a_folder_but_holding_data_is_listed() {
+    let body = stored("run.exe\\", PAYLOAD);
+    let record = Record::stored("run.exe\\", PAYLOAD, 0);
+    let rows = scan_with(
+        "a.zip",
+        &zip_from(&body, &record.bytes(), 1),
+        Limits::default(),
+    );
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1].size_bytes, Some(PAYLOAD.len() as u64), "{rows:?}");
+    assert!(
+        rows[0].notes.contains("folder entry holds data"),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_second_zip_name_cannot_make_an_entry_disappear() {
+    let mut checksum = flate2::Crc::new();
+    checksum.update(b"run.exe");
+    let value = [&[1][..], &checksum.sum().to_le_bytes(), b"run/"].concat();
+    let extra = [
+        &0x7075u16.to_le_bytes()[..],
+        &(value.len() as u16).to_le_bytes(),
+        &value,
+    ]
+    .concat();
+    let body = stored("run.exe", PAYLOAD);
+    let mut record = Record::stored("run.exe", PAYLOAD, 0);
+    record.extra = &extra;
+    let rows = scan_with(
+        "a.zip",
+        &zip_from(&body, &record.bytes(), 1),
+        Limits::default(),
+    );
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].notes.contains("second name"), "{rows:?}");
+}
+
+#[test]
+fn data_passed_over_in_cabinets_counts_toward_the_unpacked_limit() {
+    let padding = vec![0; 100_000];
+    let mut cabinet = cab_of(
+        cab::CompressionType::MsZip,
+        &[("pad.x", &padding), ("a.txt", b"hello")],
+    );
+    // Keep only the second file's entry, so that the first one's data must be passed over
+    let first = usize::from(cabinet[16]);
+    let length = 16 + "a.txt\0".len();
+    cabinet.copy_within(first + length..first + 2 * length, first);
+    cabinet[28] = 1;
+    let data = zip_of(&[("1.cab", &cabinet), ("2.cab", &cabinet)]);
+    let limits = Limits {
+        max_unpacked_bytes: 150_000,
+        ..Limits::default()
+    };
+    let rows = scan_with("a.zip", &data, limits);
+    let listed: Vec<&Row> = rows.iter().filter(|r| r.path.ends_with("a.txt")).collect();
+    assert_eq!(listed[0].sha256, HELLO_SHA, "{rows:?}");
+    assert!(
+        listed[1].notes.contains("too much unlisted data"),
         "{rows:?}"
     );
 }

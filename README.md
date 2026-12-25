@@ -130,7 +130,7 @@ don't match their extension.
 | `-d`, `--directory` | Folders, files or archives to scan |
 | `-o`, `--output` | Folder to write the Software Bill of Materials to (created if needed) |
 | `--max-depth` | How many archives deep to look (default 32) |
-| `--max-unpacked-gb` | Stop unpacking after this many GB in total (default 50) |
+| `--max-unpacked-gb` | Stop unpacking after this many GB in total, including data unpacked only to get past it (default 50) |
 | `--max-entries` | Stop after listing this many entries from inside archives (default 1,000,000) |
 
 ## The Software Bill of Materials
@@ -139,6 +139,7 @@ Each scan writes a new `bom_<date>_<time>.csv`. A file inside an archive has a p
 Control and text-direction characters in a name are shown as `\u{..}` escapes, and `!/` within a name as
 `!\/`. Paths over 4096 characters are shortened, with a note.
 Link targets and notes are escaped and shortened too.
+A `;` that could start a spreadsheet formula is written as `\u{3b}`.
 
 `extension_check` (**Extension check** in the window) says whether the contents bear out the file's extension:
 
@@ -183,9 +184,13 @@ The archive's row gets a note, and may not list everything, when:
   records (the rest is still listed)
 - a CAB uses Quantum compression, or has files that continue into another cabinet of a split set (these are
   listed but not read)
-- a CAB has folders sharing data (unpacked only up to 1 GB of it), unpacked data that no file lists, files that partly share
-  data, or bytes outside the cabinet structure (bytes laid out as an Authenticode signature, where the header
-  says, are fine; the signature is not verified)
+- a CAB has folders sharing data (unpacked only up to 1 GB per cabinet, counting compressed bytes too), unpacked
+  data that no file lists, files that partly share data, or bytes outside the cabinet structure (bytes laid out as
+  an Authenticode signature, where the header says, are fine; the signature is not verified)
+- a ZIP has a folder entry holding data (it is listed, as are names ending `\`), or an entry with a second name in an
+  extra field
+- a TAR has a folder, link or special entry, or a name ending `/`, that holds data (the data is listed too), or a pax
+  sparse file (listed as stored, not as it extracts)
 - a file reads as more than one archive format, such as a TAR or 7z that also reads as a ZIP (each is listed)
 - a TAR has a name record over 1 MiB (nothing past it is opened)
 - a 7z crashes the 7z library; a second copy of the program does the decompression, so only that archive's

@@ -60,6 +60,8 @@ impl ArchiveKind {
 pub struct ReadLimits<'a> {
     /// Bytes that may still be unpacked
     pub unpack: u64,
+    /// Set by a reader to the bytes it unpacked only to get past them
+    pub passed_over: &'a Cell<u64>,
     pub cancel: &'a AtomicBool,
 }
 
@@ -182,7 +184,7 @@ fn is_tar(header: &[u8]) -> bool {
             }
         })
         .sum();
-    block[0] != 0 && stored == Some(actual)
+    stored == Some(actual)
 }
 
 /// Calls `visit` with the name and contents of everything in the archive except folders.
@@ -228,32 +230,84 @@ fn read_tar(
     // Keep going past end markers, or the rest of joined archives would be left out
     archive.set_ignore_zeros(true);
     let mut entries = archive.entries_with_seek().map_err(|e| e.to_string())?;
+    let mut problems = Vec::new();
     loop {
         budget.set(TAR_NAME_LIMIT);
         let Some(entry) = entries.next() else { break };
         budget.set(u64::MAX);
-        let mut entry = entry.map_err(|e| e.to_string())?;
-        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let mut entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                problems.push(e.to_string());
+                break;
+            }
+        };
+        let mut name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        if let Some(real_name) = pax_sparse_name(&mut entry) {
+            problems.push("a sparse file is listed as it is stored, not as it extracts".into());
+            name = real_name.unwrap_or(name);
+        }
         let kind = entry.header().entry_type();
-        let flow = if kind.is_dir() {
-            ControlFlow::Continue(())
-        } else if kind.is_symlink() || kind.is_hard_link() {
+        let is_file = kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse();
+        // Some tools read no data for folders and links, and take what follows for more
+        // entries. A global header's data is not read that way by any.
+        let odd_data = entry.size() > 0
+            && !kind.is_pax_global_extensions()
+            && (!is_file || name.ends_with('/'));
+        if odd_data {
+            problems.push("a folder, link or special entry holds data".into());
+        }
+        let flow = if kind.is_symlink() || kind.is_hard_link() {
             let target = entry.link_name_bytes().unwrap_or_default();
             let note = format!("Link to {}", String::from_utf8_lossy(&target));
-            visit(name, Entry::Unreadable(note))
-        } else if kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse() {
-            visit(name, Entry::File(&mut entry))
+            visit(name.clone(), Entry::Unreadable(note))
+        } else if is_file || kind.is_dir() {
+            ControlFlow::Continue(())
         } else {
-            visit(
-                name,
-                Entry::Unreadable("Special file (pipe or device)".into()),
-            )
+            let note = "Special file (pipe or device)".into();
+            visit(name.clone(), Entry::Unreadable(note))
         };
         if flow.is_break() {
             break;
         }
+        // The data is listed too, so that entries hidden in it are found
+        if (is_file || odd_data)
+            && visit(
+                name.trim_end_matches('/').to_string(),
+                Entry::File(&mut entry),
+            )
+            .is_break()
+        {
+            break;
+        }
     }
-    Ok(())
+    finish(problems)
+}
+
+/// For a file that pax headers mark as sparse, its real name if they give one. The `tar`
+/// library does not expand these.
+fn pax_sparse_name<R: Read>(entry: &mut tar::Entry<R>) -> Option<Option<String>> {
+    let mut found = None;
+    for extension in entry.pax_extensions().ok()??.flatten() {
+        if extension.key_bytes().starts_with(b"GNU.sparse.") {
+            let name = found.get_or_insert(None);
+            if extension.key_bytes() == b"GNU.sparse.name" {
+                *name = Some(String::from_utf8_lossy(extension.value_bytes()).into_owned());
+            }
+        }
+    }
+    found
+}
+
+/// One error listing everything that was wrong, or `Ok` if nothing was.
+fn finish(mut problems: Vec<String>) -> Result<(), String> {
+    problems.sort_unstable();
+    problems.dedup();
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
 }
 
 /// Reads through to `data` until `left` bytes have been read. Seeking costs nothing.

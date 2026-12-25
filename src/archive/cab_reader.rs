@@ -5,7 +5,8 @@
 //! files with the same name are all listed. The `cab` library does the decompression: it is
 //! given each folder as if it were one large file, so that it is decompressed only once.
 
-use super::{Entry, ReadLimits, ReadSeek};
+use super::{Entry, ReadLimits, ReadSeek, finish};
+use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -294,6 +295,8 @@ struct FolderStream<'a> {
     keep_limit: u64,
     /// Bytes that may still be passed over, across all folders
     skip_left: &'a mut u64,
+    /// Where the bytes passed over are reported, for the limit on the whole scan
+    passed_over: &'a Cell<u64>,
     cancel: &'a AtomicBool,
 }
 
@@ -305,6 +308,8 @@ impl FolderStream<'_> {
             .skip_left
             .checked_sub(gap)
             .ok_or_else(|| io::Error::other("too much unlisted data to pass over"))?;
+        self.passed_over
+            .set(self.passed_over.get().saturating_add(gap));
         let mut left = gap;
         while left > 0 {
             if self.cancel.load(Ordering::Relaxed) {
@@ -546,7 +551,7 @@ pub fn read(
             data: &mut *data,
             position: 0,
         };
-        // A folder whose data is shared with another cabinet cannot be fully accounted for
+        // With files continued from or into another cabinet, not all data can be accounted for
         let accounted = if split { 0 } else { unpacked };
         let flow = match cab::Cabinet::new(view) {
             Ok(mut library) => match library.read_file("f") {
@@ -556,6 +561,7 @@ pub fn read(
                         position: 0,
                         keep_limit: limits.unpack,
                         skip_left: &mut skip_left,
+                        passed_over: limits.passed_over,
                         cancel: limits.cancel,
                     };
                     read_folder(folder, files, accounted, &mut problems, visit)
@@ -592,14 +598,4 @@ fn unreadable(
         visit(file.name.clone(), Entry::Unreadable(reason))?;
     }
     ControlFlow::Continue(())
-}
-
-fn finish(mut problems: Vec<String>) -> Result<(), String> {
-    problems.sort_unstable();
-    problems.dedup();
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("; "))
-    }
 }

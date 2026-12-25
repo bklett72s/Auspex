@@ -47,14 +47,33 @@ pub fn write(folder: &Path, rows: &[Row]) -> io::Result<PathBuf> {
         }
     };
 
-    // Every field is quoted, so that a spreadsheet that separates on `;` cannot split a
-    // name and take part of it for a formula
+    // Quoting alone does not stop a spreadsheet that separates on `;` from splitting a
+    // name, as it only honours quotes at the start of its own columns
     let mut writer = csv::WriterBuilder::new()
         .quote_style(csv::QuoteStyle::Always)
         .from_writer(file);
     for row in rows {
+        let mut row = row.clone();
+        for text in [&mut row.path, &mut row.extension, &mut row.notes] {
+            *text = without_formulas(text);
+        }
         writer.serialize(row)?;
     }
     writer.flush()?;
     Ok(path)
+}
+
+/// Shows a `;` as its number where what follows it could be run as a formula.
+fn without_formulas(text: &str) -> String {
+    let mut safe = String::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        let rest = text[at + c.len_utf8()..]
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+        if c == ';' && rest.starts_with(['=', '+', '-', '@']) {
+            safe.push_str("\\u{3b}");
+        } else {
+            safe.push(c);
+        }
+    }
+    safe
 }

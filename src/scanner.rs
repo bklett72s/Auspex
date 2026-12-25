@@ -6,6 +6,7 @@ use crate::file_type::{
 };
 use crate::folder_walk;
 use crate::item_path::{ItemPath, plain_note};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
@@ -257,8 +258,10 @@ impl Scanner<'_> {
         let mut stopped = None;
         let mut damaged = false;
         let unpack_limit = self.limits.max_unpacked_bytes.saturating_sub(self.unpacked);
+        let passed_over = Cell::new(0);
         let limits = ReadLimits {
             unpack: unpack_limit,
+            passed_over: &passed_over,
             cancel: self.cancel,
         };
         let mut visit = |name: String, entry: Entry| {
@@ -279,6 +282,8 @@ impl Scanner<'_> {
             archives::for_each_entry(kind, data, path, &limits, &mut visit)
         }))
         .unwrap_or_else(|_| Err("the archive reader crashed".into()));
+        // Unpacking only to get past something costs the same as unpacking a file
+        self.unpacked = self.unpacked.saturating_add(passed_over.get());
         if let Some(reason) = stopped {
             return Err(reason.into());
         }
