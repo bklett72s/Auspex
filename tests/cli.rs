@@ -70,7 +70,7 @@ fn without_a_display_the_arguments_are_required() {
 }
 
 /// A 7z whose header claims to be far larger than any computer's memory
-fn crashing_7z() -> Vec<u8> {
+fn damaged_7z() -> Vec<u8> {
     let start = [0u64.to_le_bytes(), (1u64 << 62).to_le_bytes()].concat();
     let start = [start, vec![0; 4]].concat();
     let mut crc = flate2::Crc::new();
@@ -82,10 +82,41 @@ fn crashing_7z() -> Vec<u8> {
 }
 
 #[test]
-fn a_7z_that_crashes_its_reader_does_not_end_the_scan() {
+fn a_7z_is_read_through_the_second_copy_of_the_program() {
     let input = tempfile::tempdir().unwrap();
     let output = tempfile::tempdir().unwrap();
-    fs::write(input.path().join("a.7z"), crashing_7z()).unwrap();
+    let mut archive = sevenz_rust2::ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+    for name in ["first.txt", "second.txt"] {
+        archive
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file(name),
+                Some(&b"hello"[..]),
+            )
+            .unwrap();
+    }
+    let archive = archive.finish().unwrap().into_inner();
+    fs::write(input.path().join("a.7z"), archive).unwrap();
+
+    let done = run(&[
+        "-d".as_ref(),
+        input.path().as_ref(),
+        "-o".as_ref(),
+        output.path().as_ref(),
+    ]);
+    assert!(done.status.success(), "{done:?}");
+
+    let bom = fs::read_dir(output.path()).unwrap().next().unwrap();
+    let bom = fs::read_to_string(bom.unwrap().path()).unwrap();
+    let hello = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    assert_eq!(bom.matches(hello).count(), 2, "{bom}");
+    assert!(!bom.contains("not fully listed"), "{bom}");
+}
+
+#[test]
+fn a_damaged_7z_does_not_end_the_scan() {
+    let input = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    fs::write(input.path().join("a.7z"), damaged_7z()).unwrap();
     fs::write(input.path().join("b.txt"), "after").unwrap();
 
     let done = run(&[
@@ -98,6 +129,6 @@ fn a_7z_that_crashes_its_reader_does_not_end_the_scan() {
 
     let bom = fs::read_dir(output.path()).unwrap().next().unwrap();
     let bom = fs::read_to_string(bom.unwrap().path()).unwrap();
-    assert!(bom.contains("7z reader crashed"), "{bom}");
+    assert!(bom.contains("Contents not fully listed"), "{bom}");
     assert!(bom.contains("b.txt"), "{bom}");
 }

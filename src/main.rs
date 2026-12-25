@@ -5,14 +5,16 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 // Files in directory
-mod archive_interrogater;
+mod archive;
 mod arguments_gather;
 mod bom;
 mod file_dialog;
 mod file_hasher;
-mod file_type_eval;
+mod file_type;
 mod folder_walk;
 mod gui;
+mod item_path;
+mod magic;
 mod scanner;
 
 // Function to detect if the program is running in an environment with a UI
@@ -26,15 +28,17 @@ fn has_ui() -> bool {
 // Main function: scans straight away if given a target, otherwise opens the window
 fn main() -> ExitCode {
     let args = arguments_gather::Args::parse();
-    if let Some(limit) = args.probe_7z {
-        return match archive_interrogater::probe_7z(limit) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
+    if args.read_7z {
+        // On the scanning thread, whose large stack the in-process reader would have
+        let served = scanner::spawn(archive::serve_7z);
+        return match served.map(std::thread::JoinHandle::join) {
+            Ok(Ok(Ok(()))) => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
         };
     }
     let limits = scanner::Limits {
         max_depth: args.max_depth,
-        max_unpacked_bytes: args.max_unpacked_gb << 30,
+        max_unpacked_bytes: scanner::gib_to_bytes(args.max_unpacked_gb),
         max_entries: args.max_entries,
     };
 
@@ -66,7 +70,7 @@ fn run_cli(sources: Vec<PathBuf>, output: PathBuf, limits: scanner::Limits) -> R
     let rows = scanner::spawn(move || {
         scanner::scan(
             &sources,
-            file_type_eval::load_signatures(),
+            file_type::signatures(),
             limits,
             &AtomicBool::new(false),
             &|_, _| {},
@@ -82,7 +86,7 @@ fn run_cli(sources: Vec<PathBuf>, output: PathBuf, limits: scanner::Limits) -> R
     println!("Listed {} items", rows.len());
     let mismatched = rows
         .iter()
-        .filter(|r| r.extension_check == file_type_eval::MISMATCH)
+        .filter(|r| r.extension_check == file_type::ExtensionCheck::Mismatch)
         .count();
     if mismatched > 0 {
         println!("{mismatched} do not match their extension; see the extension_check column");

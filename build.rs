@@ -4,7 +4,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const SCRIPT: &str = "python_scripts/magic_bit_scraper.py";
+const SCRIPT: &str = "python_scripts/droid_to_rust.py";
 const XML: &str = "data/DROID_SignatureFile_V122.xml";
 
 fn main() {

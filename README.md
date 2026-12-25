@@ -59,7 +59,7 @@ For 64-bit Windows.
 3. Open the extracted folder and run `auspex.exe`.
 
 ### Build from source
-You need Rust 1.88 or later ([rustup.rs](https://rustup.rs)) and Python 3.10 or later. Python only reads the
+You need Rust 1.93 or later ([rustup.rs](https://rustup.rs)) and Python 3.10 or later. Python only reads the
 signature file during the build; the built program does not need it.
 
 #### Ubuntu/WSL, with the Makefile
@@ -135,9 +135,11 @@ don't match their extension.
 
 ## The Software Bill of Materials
 Each scan writes a new `bom_<date>_<time>.csv`. A file inside an archive has a path like
-`release.zip!/vendor.tar.gz!/vendor.tar!/lib/core.py`.
+`release.zip!/vendor.tar.gz!/vendor.tar!/lib/core.py`. Every field is quoted.
+Control and text-direction characters in a name are shown as `\u{..}` escapes, and `!/` within a name as
+`!\/`. Paths over 4096 characters are shortened, with a note.
 
-`extension_check` says whether the contents bear out the file's extension:
+`extension_check` (**Extension check** in the window) says whether the contents bear out the file's extension:
 
 | Value | Meaning |
 | --- | --- |
@@ -149,8 +151,8 @@ A file is a `MISMATCH` when:
 - it has a common extension (PDF, Office, image, archive, program and so on) without that format's magic bytes
 - it is a Windows, Linux or macOS program under a name that isn't a program's
 - it has a text or source extension, such as `.txt`, `.py`, `.ps1` or `.rs`, but has a zero byte anywhere in it
-  (UTF-16 text excepted)
-- its name ends in a dot or space
+  (UTF-16 and UTF-32 text excepted)
+- its name ends in a dot or space, or contains control or text-direction characters
 
 Readable text under a text extension is a `match`. Other disguises are not caught, such as one script language
 named as another, or a script renamed to `.dat`. A `match` does not show that the file is safe.
@@ -161,17 +163,33 @@ password-protected archive, so check it before treating a Software Bill of Mater
 
 ## Archives
 - **Opened:** ZIP (and formats built on it, such as JAR, DOCX and APK), 7z, TAR, GZIP, BZIP2, XZ, Zstandard,
-  OLE2 (DOC, XLS, PPT, MSG, MSI)
-- **Noted but not opened:** RAR, CAB, ISO, LZ4, RPM, AR/DEB, and password-protected archives
-- **Not detected:** archives embedded in another file, such as self-extracting installers, including a ZIP with
-  other data put in front of it
+  OLE2 (DOC, XLS, PPT, MSG, MSI), CAB (uncompressed, MSZIP
+  and LZX)
+- **Noted but not opened:** RAR, ISO, LZ4, RPM, AR/DEB, and password-protected archives
+- **Not detected:** archives embedded in the middle of a file, and formats other than ZIP that start part way
+  through one
+
+A ZIP that starts part way through a file (a self-extracting installer, or a ZIP appended to a picture or
+another archive) is opened, with a note. Unless the file is a Windows program, only about 1 KB may follow the
+ZIP, and nothing if the file is also another archive.
 
 The archive's row gets a note, and may not list everything, when:
-- a ZIP has bytes belonging to no listed entry (as in joined ZIPs, removed directory records or appended data)
+- a ZIP has bytes belonging to no listed entry (as in joined ZIPs, removed directory records or appended data);
+  APK signing blocks and split markers are not flagged
 - a ZIP declares the wrong number of entries (the extra records are still listed)
-- a file reads as both a TAR and a ZIP (it is listed both ways)
-- a 7z crashes the 7z library; a second copy of the program reads each 7z first, so the scan carries on, but
-  7z files are decompressed twice
+- a ZIP has overlapping entries, sizes that differ between its directory and an entry, or damaged directory
+  records (the rest is still listed)
+- a CAB uses Quantum compression, or has files that continue into another cabinet of a split set (these are
+  listed but not read)
+- a CAB has unpacked data that no file lists, files that partly share data, or bytes outside the cabinet
+  structure (an Authenticode signature where the header says is fine)
+- a file reads as more than one archive format, such as a TAR or 7z that also reads as a ZIP (each is listed)
+- a TAR has a name record over 1 MiB (nothing past it is opened)
+- a 7z crashes the 7z library; a second copy of the program does the decompression, so only that archive's
+  remaining files are lost and the scan carries on
+
+A compressed file or entry that is damaged, or followed by junk, part way through keeps what was unpacked, with
+a note on it and on its archive.
 
 In the older Office formats (DOC, XLS, PPT):
 - password protection is not detected

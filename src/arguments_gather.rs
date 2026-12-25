@@ -1,4 +1,6 @@
-use crate::scanner::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_UNPACKED_GB};
+use crate::scanner::{
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_UNPACKED_GB, MAX_DEPTH_CAP,
+};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -7,9 +9,9 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(author, version, about)]
 pub struct Args {
-    /// Used by the program on itself: try reading the 7z on standard input
+    /// Used by the program on itself: send the contents of the 7z on standard input
     #[arg(long, hide = true)]
-    pub probe_7z: Option<u64>,
+    pub read_7z: bool,
 
     /// Folders, files or archives to scan
     #[arg(short, long, num_args = 1.., requires = "output")]
@@ -35,7 +37,7 @@ pub struct Args {
 // Capped because each level uses some of the scanning thread's stack
 fn parse_depth(value: &str) -> Result<usize, String> {
     match value.parse() {
-        Ok(n) if n <= 100 => Ok(n),
-        _ => Err("must be a number from 0 to 100".into()),
+        Ok(n) if n <= MAX_DEPTH_CAP => Ok(n),
+        _ => Err(format!("must be a number from 0 to {MAX_DEPTH_CAP}")),
     }
 }

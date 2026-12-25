@@ -1,3 +1,4 @@
+use crate::file_type::{ExtensionCheck, TypeBasis};
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -12,8 +13,8 @@ pub struct Row {
     pub file_type: String,
     pub extension: String,
     /// Whether the contents bear out the extension
-    pub extension_check: &'static str,
-    pub type_basis: &'static str,
+    pub extension_check: ExtensionCheck,
+    pub type_basis: TypeBasis,
     pub sha256: String,
     /// How many archives this file is inside
     pub archive_depth: usize,
@@ -27,7 +28,7 @@ pub fn prepare_destination(folder: &Path) -> io::Result<()> {
     tempfile::tempfile_in(folder).map(drop)
 }
 
-/// Writes the BOM as a new CSV file in `folder` and returns its path. Never overwrites.
+/// Writes the Software Bill of Materials as a new CSV file in `folder` and returns its path. Never overwrites.
 pub fn write(folder: &Path, rows: &[Row]) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
@@ -46,7 +47,11 @@ pub fn write(folder: &Path, rows: &[Row]) -> io::Result<PathBuf> {
         }
     };
 
-    let mut writer = csv::Writer::from_writer(file);
+    // Every field is quoted, so that a spreadsheet that separates on `;` cannot split a
+    // name and take part of it for a formula
+    let mut writer = csv::WriterBuilder::new()
+        .quote_style(csv::QuoteStyle::Always)
+        .from_writer(file);
     for row in rows {
         writer.serialize(row)?;
     }

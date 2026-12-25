@@ -1,5 +1,8 @@
 use super::*;
+use crate::file_type::{ExtensionCheck, TypeBasis};
 use std::io::Cursor;
+
+mod hostile;
 
 const HELLO_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
@@ -150,11 +153,11 @@ fn concatenated_streams_are_read_to_the_end() {
 
 #[test]
 fn unsafe_entry_names_are_listed_but_never_used_as_paths() {
-    let outside = std::env::temp_dir().join("di_escape_test.txt");
+    let outside = std::env::temp_dir().join("auspex_escape_test.txt");
     let _ = std::fs::remove_file(&outside);
-    let data = tar_of(&[("../di_escape_test.txt", b"hello")]);
+    let data = tar_of(&[("../auspex_escape_test.txt", b"hello")]);
     let rows = scan_with("a.tar", &data, Limits::default());
-    assert_eq!(rows[1].path, "a.tar!/../di_escape_test.txt");
+    assert_eq!(rows[1].path, "a.tar!/../auspex_escape_test.txt");
     assert!(!outside.exists());
 }
 
@@ -408,7 +411,6 @@ fn unsupported_archives_are_named_and_noted() {
     iso[32769..32774].copy_from_slice(b"CD001");
     for (data, kind) in [
         (b"Rar!\x1a\x07\x01\0".to_vec(), "RAR"),
-        (b"MSCF\0\0\0\0".to_vec(), "CAB"),
         (b"\x04\x22\x4d\x18".to_vec(), "LZ4"),
         (b"\xed\xab\xee\xdb".to_vec(), "RPM"),
         (b"!<arch>\n".to_vec(), "AR/DEB"),
@@ -417,7 +419,7 @@ fn unsupported_archives_are_named_and_noted() {
         let rows = scan_with("a.bin", &data, Limits::default());
         assert_eq!(rows.len(), 1, "{kind}");
         assert_eq!(rows[0].file_type, format!("{kind} archive"));
-        assert_eq!(rows[0].type_basis, "content");
+        assert_eq!(rows[0].type_basis, TypeBasis::Content);
         assert!(rows[0].notes.contains("not supported"), "{kind}");
     }
 }
@@ -520,11 +522,11 @@ fn password_protected_and_damaged_office_files_are_noted() {
 fn binary_data_added_late_in_a_text_file_is_found() {
     let clean = "print('hello')\n".repeat(20_000).into_bytes();
     let rows = scan_with("a.py", &clean, Limits::default());
-    assert_eq!(rows[0].extension_check, "match");
+    assert_eq!(rows[0].extension_check, ExtensionCheck::Match);
 
     let tainted = [clean, vec![0; 16]].concat();
     let rows = scan_with("a.py", &tainted, Limits::default());
-    assert_eq!(rows[0].extension_check, "MISMATCH");
+    assert_eq!(rows[0].extension_check, ExtensionCheck::Mismatch);
 }
 
 #[test]
@@ -538,7 +540,12 @@ fn a_tar_that_starts_like_a_zip_is_read_as_both() {
     let rows = scan_with("a.tar", &data, Limits::default());
     assert!(paths(&rows).contains(&"a.tar!/secret.exe"), "{rows:?}");
     assert!(paths(&rows).contains(&"a.tar!/in.txt"), "{rows:?}");
-    assert!(rows[0].notes.contains("both a TAR and a ZIP"), "{rows:?}");
+    assert!(
+        rows[0]
+            .notes
+            .contains("both a TAR archive and a ZIP archive"),
+        "{rows:?}"
+    );
 }
 
 #[test]
@@ -579,7 +586,9 @@ fn a_name_ending_in_a_dot_or_space_is_a_mismatch() {
     assert_eq!(rows[1].extension, ".exe");
     assert_eq!(rows[2].extension, ".pdf");
     assert!(
-        rows[1..].iter().all(|r| r.extension_check == "MISMATCH"),
+        rows[1..]
+            .iter()
+            .all(|r| r.extension_check == ExtensionCheck::Mismatch),
         "{rows:?}"
     );
 }

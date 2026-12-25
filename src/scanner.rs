@@ -1,10 +1,11 @@
-use crate::archive_interrogater::{self as archives, Entry, ReadSeek};
+use crate::archive::{self as archives, ArchiveKind, Entry, ReadSeek};
 use crate::bom::Row;
 use crate::file_hasher::read_contents;
-use crate::file_type_eval::{
-    Determination, MISMATCH, Signature, UNVERIFIED, determine, is_binary_as_text,
+use crate::file_type::{
+    Determination, ExtensionCheck, Signature, TypeBasis, determine, is_binary_as_text,
 };
 use crate::folder_walk;
+use crate::item_path::ItemPath;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
@@ -18,6 +19,11 @@ const SPOOL_BYTES: usize = 1024 * 1024;
 
 /// Stack for the scanning thread. Each level of nested archive uses some.
 const STACK_BYTES: usize = 64 * 1024 * 1024;
+/// The most levels of nesting that can be asked for, which `STACK_BYTES` leaves room for
+pub const MAX_DEPTH_CAP: usize = 100;
+
+const UNPACK_LIMIT: &str = "the limit on total unpacked size was reached";
+const SHORTENED: &str = "Its path was too long and is shortened";
 
 /// Limits that stop a malicious archive from filling the disk or never ending.
 #[derive(Debug, Clone, Copy)]
@@ -36,10 +42,15 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             max_depth: DEFAULT_MAX_DEPTH,
-            max_unpacked_bytes: DEFAULT_MAX_UNPACKED_GB << 30,
+            max_unpacked_bytes: gib_to_bytes(DEFAULT_MAX_UNPACKED_GB),
             max_entries: DEFAULT_MAX_ENTRIES,
         }
     }
+}
+
+/// Sizes are asked for in GB of 1024³ bytes.
+pub fn gib_to_bytes(gib: u64) -> u64 {
+    gib << 30
 }
 
 pub struct Scanner<'a> {
@@ -87,7 +98,7 @@ pub fn scan(
             if scanner.cancelled() {
                 return None;
             }
-            let path = found.path.display().to_string();
+            let path = ItemPath::on_disk(&found.path.display().to_string());
             match found.problem {
                 Some(reason) => scanner.add_unreadable(path, 0, reason),
                 None => match File::open(&found.path) {
@@ -105,50 +116,69 @@ impl Scanner<'_> {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    fn add_unreadable(&mut self, path: String, depth: usize, notes: String) {
+    fn add_unreadable(&mut self, path: ItemPath, depth: usize, notes: String) {
+        let index = self.rows.len();
         self.rows.push(Row {
-            extension: dotted(&extension_of(&path)),
-            path,
+            extension: dotted(&extension_of(&path.text)),
+            path: path.text,
             file_type: "Not read".into(),
-            type_basis: "none",
-            extension_check: UNVERIFIED,
+            // A disguised name is one whether or not the contents can be read
+            extension_check: if path.disguised {
+                ExtensionCheck::Mismatch
+            } else {
+                ExtensionCheck::Unverified
+            },
             archive_depth: depth,
             notes,
             ..Row::default()
         });
+        if path.shortened {
+            self.add_note(index, SHORTENED.into());
+        }
     }
 
-    /// Adds a file to the BOM and, if it is an archive, everything inside it.
-    fn inspect(&mut self, data: &mut dyn ReadSeek, path: String, depth: usize) {
-        (self.progress)(self.rows.len(), &path);
+    /// Puts `note` ahead of any the row already has.
+    fn add_note(&mut self, index: usize, note: String) {
+        let notes = &mut self.rows[index].notes;
+        if !notes.is_empty() {
+            notes.insert_str(0, "; ");
+        }
+        notes.insert_str(0, &note);
+    }
+
+    /// Adds a file to the listing and, if it is an archive, everything inside it.
+    fn inspect(&mut self, data: &mut dyn ReadSeek, path: ItemPath, depth: usize) {
+        (self.progress)(self.rows.len(), &path.text);
 
         let contents = match read_contents(&mut *data, self.cancel) {
             Ok(contents) => contents,
             Err(e) => return self.add_unreadable(path, depth, format!("Could not be read: {e}")),
         };
-        let extension = extension_of(&path);
-        // Windows drops these, so `a.exe.` can become `a.exe` when copied
-        let disguised_name = path.ends_with(['.', ' ']);
+        let extension = extension_of(&path.text);
         let mut found = determine(&contents.header, &extension, self.signatures);
-        let archive = archives::detect(&contents.header);
+        let detected = archives::detect(&contents.header);
         // Some archives have no usable entry in the signature file
-        if let Some(kind) = archive
-            && !found.basis.starts_with("signature")
+        if let Some(kind) = detected
+            && !matches!(
+                found.basis,
+                TypeBasis::Signature | TypeBasis::SignatureAndExtension
+            )
         {
             found = Determination {
                 file_type: kind.name(),
-                basis: "content",
+                basis: TypeBasis::Content,
                 ..found
             };
         }
-
-        if disguised_name || is_binary_as_text(&contents.header, &extension, contents.has_zero) {
-            found.extension_check = MISMATCH;
+        if path.disguised || is_binary_as_text(&contents.header, &extension, contents.has_zero) {
+            found.extension_check = ExtensionCheck::Mismatch;
         }
+        let readings = archives::readings(data, &contents.header);
+        drop(contents.header);
 
         let index = self.rows.len();
         self.rows.push(Row {
-            path: path.clone(),
+            path: path.text.clone(),
             size_bytes: Some(contents.size),
             file_type: found.file_type,
             extension: dotted(&extension),
@@ -158,63 +188,76 @@ impl Scanner<'_> {
             archive_depth: depth,
             notes: String::new(),
         });
-        let also_zip =
-            archive == Some(archives::ArchiveKind::Tar) && archives::is_zip(&contents.header);
-        drop(contents.header);
+        if let Err(reason) = self.list_contents(readings, data, &path.text, depth) {
+            self.add_note(index, format!("Contents not fully listed: {reason}"));
+        }
+        if path.shortened {
+            self.add_note(index, SHORTENED.into());
+        }
+    }
 
-        let Some(kind) = archive else { return };
-        let mut result = if depth >= self.limits.max_depth {
-            Err(format!(
+    /// Lists what is inside the file at `path`, under every way of reading it, since which
+    /// one a recipient gets depends on their tool.
+    fn list_contents(
+        &mut self,
+        readings: Vec<ArchiveKind>,
+        data: &mut dyn ReadSeek,
+        path: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        if readings.is_empty() {
+            return Ok(());
+        }
+        if depth >= self.limits.max_depth {
+            return Err(format!(
                 "nested more than {} archives deep",
                 self.limits.max_depth
-            ))
+            ));
+        }
+        let mut reasons = Vec::new();
+        if let [first, others @ ..] = readings.as_slice()
+            && !others.is_empty()
+        {
+            let others: Vec<String> = others.iter().map(|kind| kind.name()).collect();
+            reasons.push(format!(
+                "it reads as both a {} and a {}, so both are listed",
+                first.name(),
+                others.join(" and a ")
+            ));
+        }
+        for kind in readings {
+            reasons.extend(self.open_archive(kind, data, path, depth + 1).err());
+        }
+        if reasons.is_empty() {
+            Ok(())
         } else {
-            self.open_archive(kind, data, &path, depth + 1)
-        };
-        if also_zip && depth < self.limits.max_depth {
-            // List both readings, since which one a recipient gets depends on their tool
-            let zip = self.open_archive(archives::ArchiveKind::Zip, data, &path, depth + 1);
-            let mut reasons = vec!["it reads as both a TAR and a ZIP, so both are listed".into()];
-            reasons.extend([result, zip].into_iter().filter_map(Result::err));
-            result = Err(reasons.join("; "));
+            Err(reasons.join("; "))
         }
-        if let Err(reason) = result {
-            self.rows[index].notes = format!("Contents not fully listed: {reason}");
-        }
+    }
+
+    /// Why no more should be unpacked, if a limit has been passed.
+    fn over_unpack_limit(&self) -> Option<&'static str> {
+        (self.unpacked > self.limits.max_unpacked_bytes).then_some(UNPACK_LIMIT)
     }
 
     fn open_archive(
         &mut self,
-        kind: archives::ArchiveKind,
+        kind: ArchiveKind,
         data: &mut dyn ReadSeek,
         path: &str,
         depth: usize,
     ) -> Result<(), String> {
         let mut stopped = None;
+        let mut damaged = false;
         let unpack_limit = self.limits.max_unpacked_bytes.saturating_sub(self.unpacked);
         let mut visit = |name: String, entry: Entry| {
             if self.entries >= self.limits.max_entries {
-                stopped = Some("the limit on total archive entries was reached".to_string());
+                stopped = Some("the limit on total archive entries was reached");
                 return ControlFlow::Break(());
             }
             self.entries += 1;
-            let entry_path = format!("{path}!/{name}");
-            match entry {
-                Entry::Unreadable(reason) => self.add_unreadable(entry_path, depth, reason),
-                Entry::File(stream) => match self.unpack(stream) {
-                    Ok(mut file) => self.inspect(&mut file, entry_path, depth),
-                    Err(e) => {
-                        self.add_unreadable(
-                            entry_path,
-                            depth,
-                            format!("Could not be unpacked: {e}"),
-                        );
-                    }
-                },
-            }
-            if self.unpacked > self.limits.max_unpacked_bytes {
-                stopped = Some("the limit on total unpacked size was reached".to_string());
-            }
+            damaged |= self.add_entry(ItemPath::inside(path, &name), depth, entry);
+            stopped = self.over_unpack_limit();
             if stopped.is_some() || self.cancelled() {
                 return ControlFlow::Break(());
             }
@@ -225,17 +268,54 @@ impl Scanner<'_> {
             archives::for_each_entry(kind, data, path, unpack_limit, &mut visit)
         }))
         .unwrap_or_else(|_| Err("the archive reader crashed".into()));
-        match stopped {
-            Some(reason) => Err(reason),
-            None => listed,
+        if let Some(reason) = stopped {
+            return Err(reason.into());
+        }
+        match listed {
+            Ok(()) if damaged => Err("some entries were only partly unpacked".into()),
+            listed => listed,
+        }
+    }
+
+    /// Lists one archive entry. Returns whether it could only partly be unpacked.
+    fn add_entry(&mut self, path: ItemPath, depth: usize, entry: Entry) -> bool {
+        let stream = match entry {
+            Entry::File(stream) => stream,
+            Entry::Unreadable(reason) => {
+                self.add_unreadable(path, depth, reason);
+                return false;
+            }
+        };
+        match self.unpack(stream) {
+            Ok((mut file, damage)) => {
+                let index = self.rows.len();
+                self.inspect(&mut file, path, depth);
+                let damaged = damage.is_some();
+                if let Some(e) = damage {
+                    self.add_note(index, format!("Only partly unpacked: {e}"));
+                }
+                damaged
+            }
+            Err(e) => {
+                self.add_unreadable(path, depth, format!("Could not be unpacked: {e}"));
+                false
+            }
         }
     }
 
     /// Copies an archive entry to scratch space. The scratch file has no name of its own, so
     /// an entry called `../../something` cannot write anywhere, and it is always cleaned up.
-    fn unpack(&mut self, stream: &mut dyn Read) -> io::Result<SpooledTempFile> {
+    ///
+    /// An entry that turns out to be damaged part way keeps what came before, with the
+    /// error, so that junk added to a compressed file cannot hide its contents.
+    fn unpack(
+        &mut self,
+        stream: &mut dyn Read,
+    ) -> io::Result<(SpooledTempFile, Option<io::Error>)> {
         let mut scratch = SpooledTempFile::new(SPOOL_BYTES);
         let mut buffer = vec![0u8; 64 * 1024];
+        let mut written = false;
+        let mut damage = None;
         loop {
             if self.cancelled() {
                 return Err(io::Error::other("scan cancelled"));
@@ -244,18 +324,21 @@ impl Scanner<'_> {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if written => {
+                    damage = Some(e);
+                    break;
+                }
                 Err(e) => return Err(e),
             };
             self.unpacked = self.unpacked.saturating_add(n as u64);
             if self.unpacked > self.limits.max_unpacked_bytes {
-                return Err(io::Error::other(
-                    "the limit on total unpacked size was reached",
-                ));
+                return Err(io::Error::other(UNPACK_LIMIT));
             }
             scratch.write_all(&buffer[..n])?;
+            written = true;
         }
         io::Seek::rewind(&mut scratch)?;
-        Ok(scratch)
+        Ok((scratch, damage))
     }
 }
 

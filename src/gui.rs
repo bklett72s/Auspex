@@ -1,8 +1,11 @@
 use crate::bom::{self, Row};
+use crate::file_type::ExtensionCheck;
+use crate::item_path::shorten;
 use crate::scanner::{self, Limits};
-use crate::{file_dialog, file_type_eval};
+use crate::{file_dialog, file_type};
 use eframe::egui::{self, Align, Color32, Layout, RichText, TextEdit};
 use egui_extras::{Column, TableBuilder};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -24,12 +27,71 @@ pub fn run(destination: Option<PathBuf>, limits: Limits) -> eframe::Result {
     )
 }
 
+/// Paths longer than this are shortened in the table, so that their end still shows
+const PATH_SHOWN: usize = 60;
+
 /// A scan running in the background.
 struct Job {
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<(usize, String)>>,
-    /// The rows, or `None` if the scan was cancelled
-    result: Receiver<Option<Vec<Row>>>,
+    /// `None` if the scan was cancelled
+    result: Receiver<Option<Finished>>,
+}
+
+/// A completed scan, and where its listing was saved.
+struct Finished {
+    rows: Vec<Row>,
+    saved: io::Result<PathBuf>,
+}
+
+/// The rows of a scan, with what the table needs from them, worked out once rather than
+/// every time the window is drawn.
+#[derive(Default)]
+struct Results {
+    rows: Vec<Row>,
+    noted: usize,
+    mismatched: usize,
+    inside_archives: usize,
+    /// The rows passing the filters they were last picked with, and those filters
+    shown: Option<(Vec<usize>, Filters)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Filters {
+    only_noted: bool,
+    only_mismatched: bool,
+}
+
+fn mismatched(row: &Row) -> bool {
+    row.extension_check == ExtensionCheck::Mismatch
+}
+
+impl Results {
+    fn new(rows: Vec<Row>) -> Self {
+        Results {
+            noted: rows.iter().filter(|r| !r.notes.is_empty()).count(),
+            mismatched: rows.iter().filter(|r| mismatched(r)).count(),
+            inside_archives: rows.iter().filter(|r| r.archive_depth > 0).count(),
+            rows,
+            shown: None,
+        }
+    }
+
+    /// Makes `shown` match `filters`.
+    fn filter(&mut self, filters: Filters) {
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|(_, last)| *last == filters)
+        {
+            return;
+        }
+        let shown = (0..self.rows.len())
+            .filter(|&i| !filters.only_noted || !self.rows[i].notes.is_empty())
+            .filter(|&i| !filters.only_mismatched || mismatched(&self.rows[i]))
+            .collect();
+        self.shown = Some((shown, filters));
+    }
 }
 
 #[derive(Default)]
@@ -39,14 +101,13 @@ struct App {
     typed_source: String,
     destination: String,
     job: Option<Job>,
-    rows: Vec<Row>,
+    results: Results,
     /// Folders holding the scanned items, left off the paths shown in the table
     parents: Vec<String>,
     saved_to: Option<PathBuf>,
     error: Option<String>,
     status: Option<&'static str>,
-    only_noted: bool,
-    only_mismatched: bool,
+    filters: Filters,
 }
 
 impl App {
@@ -101,7 +162,7 @@ impl App {
     }
 
     fn start(&mut self) {
-        self.rows.clear();
+        self.results = Results::default();
         self.saved_to = None;
         self.error = None;
         self.status = None;
@@ -128,14 +189,19 @@ impl App {
         let spawned = scanner::spawn(move || {
             let outcome = scanner::scan(
                 &sources,
-                file_type_eval::load_signatures(),
+                file_type::signatures(),
                 limits,
                 &thread_cancel,
                 &|count, path| {
                     *thread_progress.lock().unwrap() = (count, path.to_string());
                 },
             );
-            let _ = sender.send(outcome);
+            // Saved here, as a large listing on a slow drive would freeze the window
+            let finished = outcome.map(|rows| Finished {
+                saved: bom::write(&folder, &rows),
+                rows,
+            });
+            let _ = sender.send(finished);
         });
         match spawned {
             Ok(_) => {
@@ -160,16 +226,21 @@ impl App {
             Ok(None) => {
                 self.status = Some("Scan cancelled. No Software Bill of Materials was saved.")
             }
-            Ok(Some(rows)) => {
-                self.rows = rows;
-                self.save();
+            Ok(Some(finished)) => {
+                self.results = Results::new(finished.rows);
+                self.saved(finished.saved);
             }
         }
         self.job = None;
     }
 
     fn save(&mut self) {
-        match bom::write(Path::new(self.destination.trim()), &self.rows) {
+        let saved = bom::write(Path::new(self.destination.trim()), &self.results.rows);
+        self.saved(saved);
+    }
+
+    fn saved(&mut self, outcome: io::Result<PathBuf>) {
+        match outcome {
             Ok(path) => {
                 self.saved_to = Some(path);
                 self.error = None;
@@ -265,37 +336,35 @@ impl App {
     }
 
     fn results_ui(&mut self, ui: &mut egui::Ui) {
-        let noted = self.rows.iter().filter(|r| !r.notes.is_empty()).count();
-        let mismatch = |r: &Row| r.extension_check == file_type_eval::MISMATCH;
-        let mismatched = self.rows.iter().filter(|r| mismatch(r)).count();
+        let results = &self.results;
+        let (noted, mismatches) = (results.noted, results.mismatched);
         ui.horizontal(|ui| {
-            let inside = self.rows.iter().filter(|r| r.archive_depth > 0).count();
             ui.strong(format!(
-                "{} items, {inside} of them inside archives",
-                self.rows.len()
+                "{} items, {} of them inside archives",
+                results.rows.len(),
+                results.inside_archives
             ));
             if noted > 0 {
                 ui.checkbox(
-                    &mut self.only_noted,
+                    &mut self.filters.only_noted,
                     format!("Show only the {noted} not fully read"),
                 );
             }
-            if mismatched > 0 {
+            if mismatches > 0 {
                 ui.checkbox(
-                    &mut self.only_mismatched,
-                    format!("Show only the {mismatched} extension mismatches"),
+                    &mut self.filters.only_mismatched,
+                    format!("Show only the {mismatches} extension mismatches"),
                 );
             }
         });
 
-        let only_noted = self.only_noted && noted > 0;
-        let only_mismatched = self.only_mismatched && mismatched > 0;
-        let shown: Vec<&Row> = self
-            .rows
-            .iter()
-            .filter(|r| !only_noted || !r.notes.is_empty())
-            .filter(|r| !only_mismatched || mismatch(r))
-            .collect();
+        self.results.filter(Filters {
+            only_noted: self.filters.only_noted && noted > 0,
+            only_mismatched: self.filters.only_mismatched && mismatches > 0,
+        });
+        let Some((shown, _)) = &self.results.shown else {
+            return;
+        };
         let cell = |ui: &mut egui::Ui, text: &str, full: &str| {
             ui.add(egui::Label::new(text).truncate())
                 .on_hover_text(full);
@@ -310,7 +379,14 @@ impl App {
             .column(Column::initial(120.0).at_least(60.0).clip(true))
             .column(Column::remainder().at_least(80.0).clip(true))
             .header(22.0, |mut header| {
-                for title in ["Path", "Bytes", "Type", "Extension", "SHA-256", "Notes"] {
+                for title in [
+                    "Path",
+                    "Bytes",
+                    "Type",
+                    "Extension check",
+                    "SHA-256",
+                    "Notes",
+                ] {
                     header.col(|ui| {
                         ui.strong(title);
                     });
@@ -318,9 +394,10 @@ impl App {
             })
             .body(|body| {
                 body.rows(20.0, shown.len(), |mut line| {
-                    let row = shown[line.index()];
+                    let row = &self.results.rows[shown[line.index()]];
                     let size = row.size_bytes.map(|s| s.to_string()).unwrap_or_default();
-                    line.col(|ui| cell(ui, self.short_path(&row.path), &row.path));
+                    let (path, _) = shorten(self.short_path(&row.path).to_string(), PATH_SHOWN);
+                    line.col(|ui| cell(ui, &path, &row.path));
                     let check = row.extension_check.to_string();
                     for text in [&size, &row.file_type, &check, &row.sha256, &row.notes] {
                         line.col(|ui| cell(ui, text, text));
@@ -374,7 +451,7 @@ impl eframe::App for App {
                         ui.weak("Add something to scan and choose where to save the Software Bill of Materials");
                     }
                     // The results are still here, so a failed save needs no new scan
-                    if !self.rows.is_empty() && self.saved_to.is_none() && ui.button("Try saving again").clicked() {
+                    if !self.results.rows.is_empty() && self.saved_to.is_none() && ui.button("Try saving again").clicked() {
                         self.save();
                     }
                 });
@@ -389,7 +466,7 @@ impl eframe::App for App {
             if let Some(path) = &self.saved_to {
                 ui.label(format!("Software Bill of Materials saved to {}", path.display()));
             }
-            if !self.rows.is_empty() {
+            if !self.results.rows.is_empty() {
                 ui.separator();
                 self.results_ui(ui);
             }
@@ -433,10 +510,10 @@ mod tests {
         app.start();
         wait(&mut app);
         assert_eq!(app.error, None);
-        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.results.rows.len(), 1);
         let folder = input.path().file_name().unwrap().to_str().unwrap();
         let expected = Path::new(folder).join("a.txt").display().to_string();
-        assert_eq!(app.short_path(&app.rows[0].path), expected);
+        assert_eq!(app.short_path(&app.results.rows[0].path), expected);
         assert_eq!(app.saved_to.unwrap().parent().unwrap(), output.path());
     }
 
@@ -487,7 +564,7 @@ mod tests {
         std::fs::write(&blocked, "").unwrap();
 
         let mut app = App::new(Some(blocked.clone()), Limits::default());
-        app.rows = vec![Row::default()];
+        app.results = Results::new(vec![Row::default()]);
         app.save();
         assert!(app.error.as_ref().unwrap().contains("could not be saved"));
         assert_eq!(app.saved_to, None);
@@ -496,5 +573,31 @@ mod tests {
         app.save();
         assert_eq!(app.error, None);
         assert!(app.saved_to.unwrap().exists());
+    }
+
+    #[test]
+    fn the_table_filters_follow_the_checkboxes() {
+        let row = |notes: &str, extension_check| Row {
+            notes: notes.into(),
+            extension_check,
+            ..Row::default()
+        };
+        let mut results = Results::new(vec![
+            row("", ExtensionCheck::Match),
+            row("damaged", ExtensionCheck::Match),
+            row("", ExtensionCheck::Mismatch),
+        ]);
+        assert_eq!((results.noted, results.mismatched), (1, 1));
+        for (only_noted, only_mismatched, expected) in [
+            (false, false, vec![0, 1, 2]),
+            (true, false, vec![1]),
+            (false, true, vec![2]),
+        ] {
+            results.filter(Filters {
+                only_noted,
+                only_mismatched,
+            });
+            assert_eq!(results.shown.as_ref().unwrap().0, expected);
+        }
     }
 }

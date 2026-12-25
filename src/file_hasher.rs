@@ -1,4 +1,4 @@
-use crate::file_type_eval::HEADER_LEN;
+use crate::file_type::HEADER_LEN;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
