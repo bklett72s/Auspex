@@ -72,8 +72,8 @@ struct LocalHeader {
     /// The packed size, which is only given here when there is no data descriptor
     packed: u64,
     data_start: u64,
-    name: Vec<u8>,
-    extra: Vec<u8>,
+    /// The name and extra field, if they were read
+    names: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Whether a ZIP begins part way through the file, as in a self-extracting installer.
@@ -212,7 +212,10 @@ fn record_location(record: &[u8]) -> (u64, u64) {
 }
 
 /// The local header at `start`, or `None` if there is not one.
-fn read_local_header(data: &mut dyn ReadSeek, start: u64) -> Option<LocalHeader> {
+///
+/// Its name and extra field are only read while `budget` lasts. Those of an honest archive
+/// add up to less than the file, but records can point many times at the same bytes.
+fn read_local_header(data: &mut dyn ReadSeek, start: u64, budget: &mut u64) -> Option<LocalHeader> {
     let mut fixed = [0; LOCAL_LEN];
     data.seek(SeekFrom::Start(start)).ok()?;
     data.read_exact(&mut fixed).ok()?;
@@ -220,14 +223,23 @@ fn read_local_header(data: &mut dyn ReadSeek, start: u64) -> Option<LocalHeader>
         return None;
     }
     let (name_len, extra_len) = (number(&fixed, 26, 2), number(&fixed, 28, 2));
-    let mut name = vec![0; name_len as usize];
-    data.read_exact(&mut name).ok()?;
-    let mut extra = vec![0; extra_len as usize];
-    data.read_exact(&mut extra).ok()?;
+    let names = match budget.checked_sub(name_len + extra_len) {
+        Some(left) => {
+            *budget = left;
+            let mut name = vec![0; name_len as usize];
+            data.read_exact(&mut name).ok()?;
+            let mut extra = vec![0; extra_len as usize];
+            data.read_exact(&mut extra).ok()?;
+            Some((name, extra))
+        }
+        None => None,
+    };
     let mut packed = number(&fixed, 18, 4);
-    if packed == SATURATED {
+    if packed == SATURATED
+        && let Some((_, extra)) = &names
+    {
         // A local ZIP64 field always holds the unpacked size, then the packed size
-        if let Some(value) = zip64_field(&extra).and_then(|field| field.get(8..16)) {
+        if let Some(value) = zip64_field(extra).and_then(|field| field.get(8..16)) {
             packed = number(value, 0, 8);
         }
     }
@@ -236,32 +248,35 @@ fn read_local_header(data: &mut dyn ReadSeek, start: u64) -> Option<LocalHeader>
         method: number(&fixed, 8, 2),
         packed,
         data_start: start.saturating_add(LOCAL_LEN as u64 + name_len + extra_len),
-        name,
-        extra,
+        names,
     })
 }
 
 /// Whether an Info-ZIP Unicode Path field gives the entry a suspicious second name. These
 /// fields are there to spell out names that the older encoding cannot, so one is odd if it
-/// puts one ASCII name in place of another, or changes a name that needed no spelling out.
+/// gives an ASCII name in place of the original, or changes a name that needed no spelling
+/// out.
 /// Tools differ on which of several fields wins, so all are checked.
 fn has_odd_second_name(name: &[u8], extra: &[u8]) -> bool {
-    extra_fields(extra)
+    let mut fields = extra_fields(extra)
         .filter(|&(id, _)| id == UNICODE_PATH_ID)
-        .any(|(_, field)| is_odd_rename(name, field))
-}
-
-fn is_odd_rename(name: &[u8], field: &[u8]) -> bool {
-    // A version, then the checksum of the name that it replaces
-    let (Some(header), Some(other)) = (field.get(..5), field.get(5..)) else {
+        .peekable();
+    if fields.peek().is_none() {
         return false;
-    };
+    }
+    // Worked out once, as a long name can come with thousands of these fields
     let mut checksum = Crc::new();
     checksum.update(name);
-    let applies = number(header, 1, 4) == u64::from(checksum.sum());
+    let checksum = u64::from(checksum.sum());
     // Tools put `?` or `_` in the plain name for what it cannot spell
     let plain = name.is_ascii() && !name.iter().any(|b| b"?_".contains(b));
-    applies && other != name && (other.is_ascii() || plain)
+    fields.any(|(_, field)| {
+        // A version, then the checksum of the name that it replaces, then the new name
+        let (Some(header), Some(other)) = (field.get(..5), field.get(5..)) else {
+            return false;
+        };
+        number(header, 1, 4) == checksum && other != name && (other.is_ascii() || plain)
+    })
 }
 
 /// Finds where the entry of one directory record lies, noting anything odd about it.
@@ -269,11 +284,12 @@ fn entry_span(
     data: &mut dyn ReadSeek,
     record: &[u8],
     offset: u64,
+    budget: &mut u64,
     problems: &mut Vec<String>,
 ) -> Span {
     let (start, packed) = record_location(record);
     let start = start.saturating_add(offset);
-    let Some(local) = read_local_header(data, start) else {
+    let Some(local) = read_local_header(data, start, budget) else {
         problems.push("an entry is not where the directory says it is".into());
         return Span {
             start,
@@ -292,14 +308,19 @@ fn entry_span(
     let name = &record[RECORD_LEN..name_end];
     // The comment follows the extra field
     let extra_end = name_end + number(record, 30, 2) as usize;
-    if has_odd_second_name(name, &record[name_end..extra_end])
-        || has_odd_second_name(&local.name, &local.extra)
-    {
-        problems.push("an entry has a second name, which some tools use instead".into());
-    }
+    let mut has_second_name = has_odd_second_name(name, &record[name_end..extra_end]);
     // A tool reading from the front goes by the local header, and would unpack otherwise
-    if local.name != name {
-        problems.push("the directory and an entry disagree about its name".into());
+    match &local.names {
+        Some((local_name, local_extra)) => {
+            has_second_name |= has_odd_second_name(local_name, local_extra);
+            if local_name != name {
+                problems.push("the directory and an entry disagree about its name".into());
+            }
+        }
+        None => problems.push("entries overlap".into()),
+    }
+    if has_second_name {
+        problems.push("an entry has a second name, which some tools use instead".into());
     }
     if local.method != number(record, 10, 2) {
         problems.push("the directory and an entry disagree about its compression".into());
@@ -458,11 +479,18 @@ fn check_layout(data: &mut dyn ReadSeek, directory_start: u64, offset: u64) -> L
     let mut problems = Vec::new();
     let mut spans = Vec::new();
     let mut position = directory_start;
+    let mut budget = directory_start;
     loop {
         match read_record(data, position) {
             Ok(Some(record)) => {
                 position += record.len() as u64;
-                spans.push(entry_span(data, &record, offset, &mut problems));
+                spans.push(entry_span(
+                    data,
+                    &record,
+                    offset,
+                    &mut budget,
+                    &mut problems,
+                ));
             }
             Ok(None) => break,
             Err(_) => {

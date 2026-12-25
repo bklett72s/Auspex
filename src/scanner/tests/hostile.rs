@@ -718,7 +718,16 @@ fn an_old_style_pax_header_holding_data_is_listed() {
 fn the_folder_lists_of_an_incremental_backup_are_not_flagged() {
     let data = tar_entry(tar::EntryType::new(b'D'), "d/", b"Yfile\0\0");
     let rows = scan_with("a.tar", &data, Limits::default());
-    assert!(rows[0].notes.is_empty(), "{rows:?}");
+    assert!(rows.iter().all(|r| r.notes.is_empty()), "{rows:?}");
+
+    // What such an entry holds is still hashed and looked into
+    let hidden = tar_of(&[("hidden.exe", PAYLOAD)]);
+    let data = tar_entry(tar::EntryType::new(b'D'), "d/", &hidden);
+    let rows = scan_with("a.tar", &data, Limits::default());
+    assert!(
+        rows.iter().any(|r| r.path.ends_with("!/hidden.exe")),
+        "{rows:?}"
+    );
 }
 
 /// A Unicode Path extra field that renames `name` to `other`.
@@ -749,6 +758,7 @@ fn a_second_zip_name_is_noted_wherever_it_is() {
     assert!(notes.contains("second name"), "{notes}");
 
     // In the local header only
+    // A local header is 30 bytes before the name, and byte 28 gives the extra field's length
     let extra = unicode_path("a.txt", "a.exe");
     let mut local = plain[..35].to_vec();
     local[28] = extra.len() as u8;

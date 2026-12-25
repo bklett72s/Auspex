@@ -249,12 +249,14 @@ fn read_tar(
         }
         let kind = entry.header().entry_type();
         let is_file = kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse();
+        // A GNU incremental backup stores a list of each folder's contents as its data.
+        // Some tools extract that as a file, so it is listed like one.
+        let is_folder_list = kind.as_byte() == b'D';
         // Some tools read no data for folders and links, and take what follows for more
-        // entries. The data of a global header, or of the folder lists in a GNU incremental
-        // backup, is read as data.
+        // entries. The data of a global header is read as data.
         let odd_data = entry.size() > 0
             && !kind.is_pax_global_extensions()
-            && kind.as_byte() != b'D'
+            && !is_folder_list
             && (!is_file || name.ends_with('/'));
         if odd_data {
             problems.push("a folder, link or special entry holds data".into());
@@ -263,7 +265,7 @@ fn read_tar(
             let target = entry.link_name_bytes().unwrap_or_default();
             let note = format!("Link to {}", String::from_utf8_lossy(&target));
             visit(name.clone(), Entry::Unreadable(note))
-        } else if is_file || kind.is_dir() {
+        } else if is_file || is_folder_list || kind.is_dir() {
             ControlFlow::Continue(())
         } else {
             let note = "Special file (pipe or device)".into();
@@ -273,7 +275,7 @@ fn read_tar(
             break;
         }
         // The data is listed too, so that entries hidden in it are found
-        if (is_file || odd_data)
+        if (is_file || is_folder_list || odd_data)
             && visit(
                 name.trim_end_matches('/').to_string(),
                 Entry::File(&mut entry),
