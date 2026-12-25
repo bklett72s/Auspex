@@ -17,33 +17,46 @@ There are two ways to install. Most people should download the program.
 
 ### Download the program
 No Rust, Python, Git or `make` needed. Get the file for your system from the
-[releases page](https://github.com/bklett72s/auspex/releases).
+[releases page](https://github.com/bklett72s/auspex/releases), along with its `.sha256` checksum file. In the
+commands below, replace `<INSERT VERSION>` with the version you downloaded, such as `1.0.1`.
 
 #### Linux
 For x86_64 with glibc 2.35 or later (Ubuntu 22.04 or later).
 
-1. Unpack the download and go into its folder.
+1. In the folder with both files, check the download. Continue only if it prints `OK`.
 
-       tar -xzf auspex-v*-linux-x86_64.tar.gz
-       cd auspex-v*-linux-x86_64
+       sha256sum -c auspex-v<INSERT VERSION>-linux-x86_64.tar.gz.sha256
 
-2. Install the packages the window needs (skip for command line use).
+2. Unpack it and go into its folder.
+
+       tar -xzf auspex-v<INSERT VERSION>-linux-x86_64.tar.gz
+       cd auspex-v<INSERT VERSION>-linux-x86_64
+
+3. Install the packages the window needs (skip for command line use).
 
        sudo apt install libxkbcommon-x11-0 zenity
 
-3. Copy the program to `~/.local/bin`.
+4. Copy the program to `~/.local/bin`.
 
        install -D -m 755 auspex ~/.local/bin/auspex
 
-4. Open a new terminal, then run it.
+5. Open a new terminal, then run it.
 
        auspex
+
+If the command is not found, `~/.local/bin` is not on your `PATH`. Add it, then open a new terminal:
+
+    echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 
 #### Windows
 For 64-bit Windows.
 
-1. Right-click the downloaded zip and choose **Extract All**.
-2. Open the extracted folder and run `auspex.exe`.
+1. In PowerShell, in the folder with both files, check the download. Continue only if it prints `True`.
+
+       (Get-FileHash auspex-v<INSERT VERSION>-windows-x86_64.zip).Hash -eq (-split (Get-Content auspex-v<INSERT VERSION>-windows-x86_64.zip.sha256))[0]
+
+2. Right-click the zip and choose **Extract All**.
+3. Open the extracted folder and run `auspex.exe`.
 
 ### Build from source
 You need Rust 1.88 or later ([rustup.rs](https://rustup.rs)) and Python 3.10 or later. Python only reads the
