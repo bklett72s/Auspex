@@ -1,21 +1,24 @@
 //! Lists 7z archives through a second copy of the program.
 //!
 //! The 7z library sizes buffers from numbers in the file, so a crafted one can end the
-//! whole program. The copy does the decompression and sends the contents back over a
-//! pipe, so that only it is lost, along with nothing already listed.
+//! whole program. A second copy does the decompression and sends the contents back over a
+//! pipe, so a crash loses only that copy. Entries already listed are kept.
 //!
 //! The copy sends, with every number a little-endian `u32`:
 //! - for each file, `FILE`, the name, then its contents as length-prefixed chunks ending
-//!   with an empty one
+//!   with an empty one, or with `FAILED_CHUNK` if it cannot be decompressed further
 //! - then `END` and an error message, which is empty if all went well
 
 use super::{Entry, ReadSeek};
+use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Password};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::ops::ControlFlow;
 
 const FILE: u8 = b'F';
 const END: u8 = b'E';
 const CHUNK: usize = 64 * 1024;
+/// A length no chunk can have, which says that the file is cut short
+const FAILED_CHUNK: u32 = u32::MAX;
 
 /// Lists a 7z using a second copy of this program. Inside the unit tests, which cannot act
 /// as that copy, it reads the archive directly.
@@ -106,8 +109,7 @@ fn send_file(name: &str, stream: &mut dyn Read, output: &mut dyn Write) -> io::R
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                // A length no chunk can have says that the file is cut short
-                output.write_all(&u32::MAX.to_le_bytes())?;
+                output.write_all(&FAILED_CHUNK.to_le_bytes())?;
                 return Err(e);
             }
         };
@@ -189,7 +191,7 @@ impl Read for Chunks<'_> {
         }
         if self.left == 0 {
             self.left = receive_number(self.input)?;
-            if self.left == 0 || self.left == u32::MAX {
+            if self.left == 0 || self.left == FAILED_CHUNK {
                 self.done = true;
                 return if self.left == 0 {
                     Ok(0)
@@ -216,17 +218,55 @@ fn read_directly(
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> Result<(), String> {
     // The library reads a few bytes at a time, which is slow straight from a file
-    let buffered = BufReader::new(data);
-    let mut archive = sevenz_rust2::ArchiveReader::new(buffered, sevenz_rust2::Password::empty())
-        .map_err(|e| e.to_string())?;
-    archive
-        .for_each_entries(|entry, stream| {
-            if entry.is_directory() {
-                return Ok(true);
-            }
-            Ok(visit(entry.name().to_string(), Entry::File(stream)).is_continue())
-        })
-        .map_err(|e| e.to_string())
+    let mut source = BufReader::new(data);
+    let password = Password::empty();
+    let mut archive = Archive::read(&mut source, &password).map_err(|e| e.to_string())?;
+    group_files_with_data(&mut archive);
+
+    let mut listed = 0;
+    let mut each = |entry: &ArchiveEntry, stream: &mut dyn Read| {
+        listed += usize::from(entry.has_stream());
+        if entry.is_directory() {
+            return Ok(true);
+        }
+        Ok(visit(entry.name().to_string(), Entry::File(stream)).is_continue())
+    };
+    for block in 0..archive.blocks.len() {
+        let decoder = BlockDecoder::new(1, block, &archive, &password, &mut source);
+        if !decoder
+            .for_each_entries(&mut each)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
+    }
+    // Then everything that has no data of its own
+    for entry in archive.files.iter().filter(|entry| !entry.has_stream()) {
+        if !each(entry, &mut io::empty()).map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+    }
+    let expected = archive.files.iter().filter(|e| e.has_stream()).count();
+    if listed < expected {
+        return Err(format!("{} files could not be reached", expected - listed));
+    }
+    Ok(())
+}
+
+/// The library takes a block's files to be consecutive entries, so an empty one among them
+/// pushes the last file with data out of the block, unlisted. This moves every entry with
+/// data ahead of those without, and points each block at its files again.
+fn group_files_with_data(archive: &mut Archive) {
+    archive.files.sort_by_key(|entry| !entry.has_stream());
+    let mut first = 0;
+    for block in 0..archive.blocks.len() {
+        // `BlockDecoder` is the only public way to ask how many files a block holds
+        let count =
+            BlockDecoder::<io::Empty>::new(1, block, archive, &Password::empty(), &mut io::empty())
+                .entry_count();
+        archive.stream_map.block_first_file_index[block] = first;
+        first += count;
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +306,66 @@ mod tests {
             ControlFlow::Continue(())
         });
         (files, outcome)
+    }
+
+    /// One solid block holding `a.txt` and `b.exe`, with an empty file between them
+    fn interleaved() -> Vec<u8> {
+        let mut header = vec![
+            1, 4, // header, streams
+            6, 0, 1, 9, 8, 0, // packed: at 0, one stream of 8 bytes
+            7, 11, 1, 0, 1, 1, 0, 12, 8, 0, // one block, copied, of 8 bytes
+            8, 13, 2, 9, 4, 0, // holding two files, the first of 4 bytes
+            0, // end of streams
+            5, 3, // three files
+            14, 1, 0x40, // the second has no data
+            15, 1, 0x80, // and is an empty file
+        ];
+        let names: Vec<u8> = "a.txt\0none\0b.exe\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        header.extend([17, names.len() as u8 + 1, 0]);
+        header.extend(names);
+        header.extend([0, 0]);
+        let crc = |bytes: &[u8]| {
+            let mut crc = flate2::Crc::new();
+            crc.update(bytes);
+            crc.sum()
+        };
+        let start = [
+            &8u64.to_le_bytes()[..],
+            &(header.len() as u64).to_le_bytes(),
+            &crc(&header).to_le_bytes(),
+        ]
+        .concat();
+        let mut data = b"7z\xbc\xaf\x27\x1c\0\x04".to_vec();
+        data.extend(crc(&start).to_le_bytes());
+        data.extend(start);
+        data.extend(b"AAAAMZMZ");
+        data.extend(header);
+        data
+    }
+
+    #[test]
+    fn an_empty_file_among_others_hides_none_of_them() {
+        let mut files = Vec::new();
+        let listed = read_directly(&mut Cursor::new(interleaved()), &mut |name, entry| {
+            let mut contents = Vec::new();
+            if let Entry::File(stream) = entry {
+                stream.read_to_end(&mut contents).unwrap();
+            }
+            files.push((name, contents));
+            ControlFlow::Continue(())
+        });
+        assert_eq!(listed, Ok(()));
+        assert_eq!(
+            files,
+            [
+                ("a.txt".into(), b"AAAA".to_vec()),
+                ("b.exe".into(), b"MZMZ".to_vec()),
+                ("none".into(), Vec::new()),
+            ]
+        );
     }
 
     #[test]

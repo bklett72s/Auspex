@@ -1,11 +1,11 @@
-use crate::archive::{self as archives, ArchiveKind, Entry, ReadSeek};
+use crate::archive::{self as archives, ArchiveKind, Entry, ReadLimits, ReadSeek};
 use crate::bom::Row;
 use crate::file_hasher::read_contents;
 use crate::file_type::{
     Determination, ExtensionCheck, Signature, TypeBasis, determine, is_binary_as_text,
 };
 use crate::folder_walk;
-use crate::item_path::ItemPath;
+use crate::item_path::{ItemPath, plain_note};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
@@ -24,6 +24,12 @@ pub const MAX_DEPTH_CAP: usize = 100;
 
 const UNPACK_LIMIT: &str = "the limit on total unpacked size was reached";
 const SHORTENED: &str = "Its path was too long and is shortened";
+/// Longest note about one thing, such as the target of a link
+const NOTE_LIMIT: usize = 1024;
+/// Longest set of reasons why an archive's contents are not all listed
+const REASONS_LIMIT: usize = 4096;
+/// Longest target that is believed to be that of a symbolic link
+const LINK_TARGET_LIMIT: u64 = 4096;
 
 /// Limits that stop a malicious archive from filling the disk or never ending.
 #[derive(Debug, Clone, Copy)]
@@ -129,7 +135,7 @@ impl Scanner<'_> {
                 ExtensionCheck::Unverified
             },
             archive_depth: depth,
-            notes,
+            notes: plain_note(&notes, NOTE_LIMIT),
             ..Row::default()
         });
         if path.shortened {
@@ -143,10 +149,11 @@ impl Scanner<'_> {
         if !notes.is_empty() {
             notes.insert_str(0, "; ");
         }
-        notes.insert_str(0, &note);
+        notes.insert_str(0, &plain_note(&note, REASONS_LIMIT));
     }
 
-    /// Adds a file to the listing and, if it is an archive, everything inside it.
+    /// Adds a file to the listing and, if it is an archive, everything inside it. The
+    /// file's own row is always the first one added, which `add_entry` relies on.
     fn inspect(&mut self, data: &mut dyn ReadSeek, path: ItemPath, depth: usize) {
         (self.progress)(self.rows.len(), &path.text);
 
@@ -250,6 +257,10 @@ impl Scanner<'_> {
         let mut stopped = None;
         let mut damaged = false;
         let unpack_limit = self.limits.max_unpacked_bytes.saturating_sub(self.unpacked);
+        let limits = ReadLimits {
+            unpack: unpack_limit,
+            cancel: self.cancel,
+        };
         let mut visit = |name: String, entry: Entry| {
             if self.entries >= self.limits.max_entries {
                 stopped = Some("the limit on total archive entries was reached");
@@ -265,7 +276,7 @@ impl Scanner<'_> {
         };
         // A bug in an archive library must not lose the rest of the scan
         let listed = panic::catch_unwind(AssertUnwindSafe(|| {
-            archives::for_each_entry(kind, data, path, unpack_limit, &mut visit)
+            archives::for_each_entry(kind, data, path, &limits, &mut visit)
         }))
         .unwrap_or_else(|_| Err("the archive reader crashed".into()));
         if let Some(reason) = stopped {
@@ -279,8 +290,9 @@ impl Scanner<'_> {
 
     /// Lists one archive entry. Returns whether it could only partly be unpacked.
     fn add_entry(&mut self, path: ItemPath, depth: usize, entry: Entry) -> bool {
-        let stream = match entry {
-            Entry::File(stream) => stream,
+        let (stream, is_link) = match entry {
+            Entry::File(stream) => (stream, false),
+            Entry::Link(stream) => (stream, true),
             Entry::Unreadable(reason) => {
                 self.add_unreadable(path, depth, reason);
                 return false;
@@ -289,7 +301,16 @@ impl Scanner<'_> {
         match self.unpack(stream) {
             Ok((mut file, damage)) => {
                 let index = self.rows.len();
+                let disguised = path.disguised;
+                let link = is_link.then(|| link_note(&mut file));
                 self.inspect(&mut file, path, depth);
+                if let Some((note, is_target)) = link {
+                    // A target is text whatever the link is named, so that is no mismatch
+                    if is_target && !disguised {
+                        self.rows[index].extension_check = ExtensionCheck::Unverified;
+                    }
+                    self.add_note(index, note);
+                }
                 let damaged = damage.is_some();
                 if let Some(e) = damage {
                     self.add_note(index, format!("Only partly unpacked: {e}"));
@@ -339,6 +360,24 @@ impl Scanner<'_> {
         }
         io::Seek::rewind(&mut scratch)?;
         Ok((scratch, damage))
+    }
+}
+
+/// The note for a symbolic link, and whether its contents look like a real target. The
+/// file is left at its start.
+fn link_note(file: &mut dyn ReadSeek) -> (String, bool) {
+    let mut start = Vec::new();
+    let read = Read::take(&mut *file, LINK_TARGET_LIMIT + 1).read_to_end(&mut start);
+    let rewound = file.rewind();
+    let target = std::str::from_utf8(&start).ok().filter(|target| {
+        read.is_ok()
+            && rewound.is_ok()
+            && start.len() as u64 <= LINK_TARGET_LIMIT
+            && !target.chars().any(char::is_control)
+    });
+    match target {
+        Some(target) => (format!("Symbolic link to {target}"), true),
+        None => ("Marked as a symbolic link".into(), false),
     }
 }
 

@@ -138,6 +138,7 @@ Each scan writes a new `bom_<date>_<time>.csv`. A file inside an archive has a p
 `release.zip!/vendor.tar.gz!/vendor.tar!/lib/core.py`. Every field is quoted.
 Control and text-direction characters in a name are shown as `\u{..}` escapes, and `!/` within a name as
 `!\/`. Paths over 4096 characters are shortened, with a note.
+Link targets and notes are escaped and shortened too.
 
 `extension_check` (**Extension check** in the window) says whether the contents bear out the file's extension:
 
@@ -170,19 +171,21 @@ password-protected archive, so check it before treating a Software Bill of Mater
   through one
 
 A ZIP that starts part way through a file (a self-extracting installer, or a ZIP appended to a picture or
-another archive) is opened, with a note. Unless the file is a Windows program, only about 1 KB may follow the
-ZIP, and nothing if the file is also another archive.
+another archive) is opened, with a note, if it ends within the last 128 KiB. If the file is also another
+archive (and not a Windows program), nothing may follow the ZIP unless it lies past the declared end of a 7z
+or CAB.
 
 The archive's row gets a note, and may not list everything, when:
 - a ZIP has bytes belonging to no listed entry (as in joined ZIPs, removed directory records or appended data);
-  APK signing blocks and split markers are not flagged
+  split markers and well-formed APK signing blocks holding a signature (not verified) are not flagged
 - a ZIP declares the wrong number of entries (the extra records are still listed)
 - a ZIP has overlapping entries, sizes that differ between its directory and an entry, or damaged directory
   records (the rest is still listed)
 - a CAB uses Quantum compression, or has files that continue into another cabinet of a split set (these are
   listed but not read)
-- a CAB has unpacked data that no file lists, files that partly share data, or bytes outside the cabinet
-  structure (an Authenticode signature where the header says is fine)
+- a CAB has folders sharing data (not unpacked), unpacked data that no file lists, files that partly share
+  data, or bytes outside the cabinet structure (bytes laid out as an Authenticode signature, where the header
+  says, are fine; the signature is not verified)
 - a file reads as more than one archive format, such as a TAR or 7z that also reads as a ZIP (each is listed)
 - a TAR has a name record over 1 MiB (nothing past it is opened)
 - a 7z crashes the 7z library; a second copy of the program does the decompression, so only that archive's
@@ -196,4 +199,5 @@ In the older Office formats (DOC, XLS, PPT):
 - macro code is listed as stored, still compressed
 - a file inserted as an OLE package keeps its wrapper, so its hash differs from the original's
 
-Archives are recognised by content, not file name. Symbolic links are listed but not followed.
+Archives are recognised by content, not file name. Symbolic links are listed but not followed; one stored in a
+ZIP is also hashed and inspected like a file, with a note.

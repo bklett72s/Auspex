@@ -297,6 +297,10 @@ fn check_extension(header: &[u8], extension: &str, signature_agrees: bool) -> Ex
     if extension == "class" && is_program(header) {
         return Mismatch;
     }
+    // pzstd and others put a frame of metadata first
+    if extension == "zst" && magic::is_skippable_frame(header) {
+        return ExtensionCheck::Match;
+    }
     if let Some(magics) = required_magic(extension) {
         return matches_if(magics.iter().any(|magic| header.starts_with(magic)));
     }

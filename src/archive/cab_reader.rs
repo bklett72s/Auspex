@@ -5,9 +5,10 @@
 //! files with the same name are all listed. The `cab` library does the decompression: it is
 //! given each folder as if it were one large file, so that it is decompressed only once.
 
-use super::{Entry, ReadSeek};
+use super::{Entry, ReadLimits, ReadSeek};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const HEADER_LEN: u64 = 36;
 const FOLDER_LEN: u64 = 8;
@@ -22,6 +23,8 @@ const RESERVE_FLAG: u16 = 4;
 const FIRST_CONTINUED: u16 = 0xfffd;
 /// Longest name or label read from a cabinet
 const NAME_LIMIT: u64 = 4096;
+/// How an Authenticode signature (PKCS #7 signed data) names its own type
+const SIGNED_DATA_ID: &[u8] = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02";
 
 struct Folder {
     data_start: u32,
@@ -140,21 +143,70 @@ fn parse(data: &mut dyn ReadSeek) -> io::Result<Cabinet> {
     })
 }
 
-/// The range a folder's data blocks take, and how many bytes they decompress to.
+/// What the block headers of a folder say about it.
+struct Extent {
+    /// Where its blocks start and end in the file, as far as they could be followed
+    range: (u64, u64),
+    /// How many bytes they decompress to
+    unpacked: u64,
+    /// Why the blocks could not all be followed
+    error: Option<io::Error>,
+}
+
+/// Follows a folder's blocks. `blocks_left` is shared by all folders: as each block takes
+/// at least a header, a cabinet cannot hold more blocks than it has room for.
 fn measure_folder(
     data: &mut dyn ReadSeek,
     folder: &Folder,
     data_reserve: u8,
-) -> io::Result<((u64, u64), u64)> {
+    blocks_left: &mut u64,
+    cancel: &AtomicBool,
+) -> Extent {
     let start = u64::from(folder.data_start);
-    let (mut position, mut unpacked) = (start, 0);
-    for _ in 0..folder.blocks {
-        data.seek(SeekFrom::Start(position))?;
-        let block: [u8; BLOCK_HEADER_LEN as usize] = take(&mut *data)?;
-        position += BLOCK_HEADER_LEN + u64::from(data_reserve) + u64::from(u16_at(&block, 4));
-        unpacked += u64::from(u16_at(&block, 6));
+    let mut extent = Extent {
+        range: (start, start),
+        unpacked: 0,
+        error: None,
+    };
+    let mut measure = || -> io::Result<()> {
+        for _ in 0..folder.blocks {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::other("scan cancelled"));
+            }
+            *blocks_left = blocks_left
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other("more blocks than the cabinet has room for"))?;
+            data.seek(SeekFrom::Start(extent.range.1))?;
+            let block: [u8; BLOCK_HEADER_LEN as usize] = take(&mut *data)?;
+            extent.range.1 +=
+                BLOCK_HEADER_LEN + u64::from(data_reserve) + u64::from(u16_at(&block, 4));
+            extent.unpacked += u64::from(u16_at(&block, 6));
+        }
+        Ok(())
+    };
+    extent.error = measure().err();
+    extent
+}
+
+/// Which folders use data that an earlier one in the file already does. Real cabinets never
+/// do, and decompressing the same data for each could take forever.
+fn folders_sharing_data(extents: &[Extent]) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..extents.len()).collect();
+    order.sort_by_key(|&i| extents[i].range);
+    let mut shares = vec![false; extents.len()];
+    let mut covered = 0;
+    for i in order {
+        let (start, end) = extents[i].range;
+        if start == end {
+            continue;
+        }
+        if start < covered {
+            shares[i] = true;
+        } else {
+            covered = end;
+        }
     }
-    Ok(((start, position), unpacked))
+    shares
 }
 
 /// The start of a cabinet with one folder holding one file, `f`, which is followed by the
@@ -229,13 +281,30 @@ struct FolderStream<'a> {
     position: u64,
     /// Largest file that is set aside to be listed again under another name
     keep_limit: u64,
+    /// Bytes that may still be passed over, across all folders
+    skip_left: &'a mut u64,
+    cancel: &'a AtomicBool,
 }
 
 impl FolderStream<'_> {
     /// Moves to `offset`, returning how many bytes were passed over.
     fn skip_to(&mut self, offset: u64) -> io::Result<u64> {
         let gap = offset - self.position;
-        io::copy(&mut (&mut *self.stream).take(gap), &mut io::sink())?;
+        *self.skip_left = self
+            .skip_left
+            .checked_sub(gap)
+            .ok_or_else(|| io::Error::other("too much unlisted data to pass over"))?;
+        let mut left = gap;
+        while left > 0 {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::other("scan cancelled"));
+            }
+            let step = left.min(64 * 1024);
+            if io::copy(&mut (&mut *self.stream).take(step), &mut io::sink())? < step {
+                break;
+            }
+            left -= step;
+        }
         self.position = offset;
         Ok(gap)
     }
@@ -326,6 +395,24 @@ fn read_folder(
     ControlFlow::Continue(())
 }
 
+/// Whether the `size` bytes at `at` are laid out as a signature: one DER sequence of that
+/// length, holding PKCS #7 signed data. The signature itself is not verified.
+fn is_signature(data: &mut dyn ReadSeek, at: u64, size: u64) -> io::Result<bool> {
+    data.seek(SeekFrom::Start(at))?;
+    let mut start = Vec::new();
+    Read::take(&mut *data, 32).read_to_end(&mut start)?;
+    let [0x30, form @ 0x82..=0x83, rest @ ..] = start.as_slice() else {
+        return Ok(false);
+    };
+    let length_bytes = usize::from(form & 0x7f);
+    let Some((length, contents)) = rest.split_at_checked(length_bytes) else {
+        return Ok(false);
+    };
+    let total = 2 + length_bytes as u64 + length.iter().fold(0, |n, &b| n << 8 | u64::from(b));
+    // Signing tools pad to a multiple of eight bytes
+    Ok(total <= size && size - total < 8 && contents.starts_with(SIGNED_DATA_ID))
+}
+
 /// How many bytes of the cabinet are not part of its tables or any folder's data, not
 /// counting a signature where the header says it is.
 fn unused_bytes(
@@ -344,15 +431,18 @@ fn unused_bytes(
 
     let length = data.seek(SeekFrom::End(0))?;
     let trailing = length.saturating_sub(cabinet.length);
-    let signed = cabinet
-        .signature
-        .is_some_and(|(at, size)| at == cabinet.length && size == trailing);
+    let signed = match cabinet.signature {
+        Some((at, size)) if at == cabinet.length && size == trailing => {
+            is_signature(data, at, size)?
+        }
+        _ => false,
+    };
     Ok(if signed { unused } else { unused + trailing })
 }
 
 pub fn read(
     data: &mut dyn ReadSeek,
-    unpack_limit: u64,
+    limits: &ReadLimits,
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> Result<(), String> {
     let cabinet = parse(data).map_err(|e| e.to_string())?;
@@ -373,20 +463,45 @@ pub fn read(
     }
     let split = cabinet.files.iter().any(|f| f.folder >= FIRST_CONTINUED);
 
-    let mut ranges = Vec::new();
+    let length = data.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let mut blocks_left = length / BLOCK_HEADER_LEN;
+    let extents: Vec<Extent> = cabinet
+        .folders
+        .iter()
+        .map(|folder| {
+            measure_folder(
+                data,
+                folder,
+                cabinet.data_reserve,
+                &mut blocks_left,
+                limits.cancel,
+            )
+        })
+        .collect();
+    let shares = folders_sharing_data(&extents);
+    let ranges = extents.iter().map(|extent| extent.range).collect();
+
+    let mut skip_left = limits.unpack;
     for (number, folder) in cabinet.folders.iter().enumerate() {
+        if limits.cancel.load(Ordering::Relaxed) {
+            return finish(problems);
+        }
         let files: Vec<&CabFile> = cabinet
             .files
             .iter()
             .filter(|file| usize::from(file.folder) == number)
             .collect();
-        let measured = measure_folder(data, folder, cabinet.data_reserve);
-        let unpacked = match measured {
-            Ok((range, unpacked)) => {
-                ranges.push(range);
-                unpacked
+        let extent = &extents[number];
+        if shares[number] {
+            let error = io::Error::other("its folder shares data with another");
+            if unreadable(files, &error, &mut problems, visit).is_break() {
+                return finish(problems);
             }
-            Err(e) => {
+            continue;
+        }
+        let unpacked = match &extent.error {
+            None => extent.unpacked,
+            Some(e) => {
                 problems.push(format!("a folder's data is cut short: {e}"));
                 u64::from(u32::MAX)
             }
@@ -405,7 +520,9 @@ pub fn read(
                     let folder = FolderStream {
                         stream: &mut stream,
                         position: 0,
-                        keep_limit: unpack_limit,
+                        keep_limit: limits.unpack,
+                        skip_left: &mut skip_left,
+                        cancel: limits.cancel,
                     };
                     read_folder(folder, files, accounted, &mut problems, visit)
                 }

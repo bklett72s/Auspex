@@ -12,6 +12,7 @@ use lzma_rust2::XzReader;
 use std::cell::Cell;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
+use std::sync::atomic::AtomicBool;
 use zstd::ZstdReader;
 
 /// Refuse XZ streams that ask for more decoder memory than this (in KiB).
@@ -55,9 +56,18 @@ impl ArchiveKind {
     }
 }
 
+/// What a reader may spend on one archive.
+pub struct ReadLimits<'a> {
+    /// Bytes that may still be unpacked
+    pub unpack: u64,
+    pub cancel: &'a AtomicBool,
+}
+
 /// One thing inside an archive.
 pub enum Entry<'a> {
     File(&'a mut dyn Read),
+    /// Stored as a symbolic link, with contents that some tools write out as a file
+    Link(&'a mut dyn Read),
     /// Listed in the archive but without readable contents, and why
     Unreadable(String),
 }
@@ -82,10 +92,28 @@ pub fn readings(data: &mut dyn ReadSeek, header: &[u8]) -> Vec<ArchiveKind> {
     }
     // ZIPs are read from their end, so anything may be in front of one
     let tried = matches!(first, Some(ArchiveKind::Zip | ArchiveKind::Tar));
-    if !tried && zip_reader::is_appended(data, header, first.is_some()) {
+    if !tried && zip_reader::is_appended(data, header, first) {
         readings.push(ArchiveKind::Zip);
     }
     readings
+}
+
+/// What follows any skippable frames, which Zstandard and LZ4 both allow at the start.
+/// Frames that run past the header are taken to be Zstandard, whose reader will tell.
+fn after_skippable_frames(header: &[u8]) -> ArchiveKind {
+    let mut rest = header;
+    while magic::is_skippable_frame(rest) {
+        let Some(length) = rest.get(4..8).and_then(|b| b.try_into().ok()) else {
+            break;
+        };
+        let end = (u32::from_le_bytes(length) as usize).saturating_add(8);
+        rest = rest.get(end..).unwrap_or_default();
+    }
+    if rest.starts_with(magic::LZ4) {
+        ArchiveKind::Unsupported("LZ4")
+    } else {
+        ArchiveKind::Zstd
+    }
 }
 
 fn detect_by_magic(header: &[u8]) -> Option<ArchiveKind> {
@@ -107,6 +135,8 @@ fn detect_by_magic(header: &[u8]) -> Option<ArchiveKind> {
         Some(Xz)
     } else if starts(magic::ZSTD) {
         Some(Zstd)
+    } else if magic::is_skippable_frame(header) {
+        Some(after_skippable_frames(header))
     } else if starts(magic::OLE2) {
         Some(Ole2)
     } else if starts(magic::RAR) {
@@ -161,7 +191,7 @@ pub fn for_each_entry(
     kind: ArchiveKind,
     data: &mut dyn ReadSeek,
     archive_name: &str,
-    unpack_limit: u64,
+    limits: &ReadLimits,
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> Result<(), String> {
     data.rewind().map_err(|e| e.to_string())?;
@@ -171,9 +201,9 @@ pub fn for_each_entry(
     };
 
     match kind {
-        ArchiveKind::Zip => zip_reader::read(data, unpack_limit, visit),
+        ArchiveKind::Zip => zip_reader::read(data, visit),
         ArchiveKind::SevenZip => sevenz_reader::read(data, visit),
-        ArchiveKind::Cab => cab_reader::read(data, unpack_limit, visit),
+        ArchiveKind::Cab => cab_reader::read(data, limits, visit),
         ArchiveKind::Tar => read_tar(data, visit),
         ArchiveKind::Gzip => single(&mut MultiGzDecoder::new(data)),
         ArchiveKind::Bzip2 => single(&mut MultiBzDecoder::new(data)),

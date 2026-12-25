@@ -47,6 +47,20 @@ impl ItemPath {
     }
 }
 
+/// A note that may quote a file, such as the target of a link: characters that could hide
+/// or reorder text are shown as their numbers, and it is cut to `limit`.
+pub fn plain_note(note: &str, limit: usize) -> String {
+    let mut plain = String::new();
+    for c in note.chars() {
+        if c.is_control() || is_direction_mark(c) {
+            plain.extend(c.escape_unicode());
+        } else {
+            plain.push(c);
+        }
+    }
+    shorten(plain, limit).0
+}
+
 /// Characters that change the direction text is shown in, so `gpj.exe` can look like
 /// `exe.jpg`
 fn is_direction_mark(c: char) -> bool {

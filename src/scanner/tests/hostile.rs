@@ -112,7 +112,8 @@ fn a_size_larger_than_the_entry_really_has_is_noted() {
     let packed = encoder.finish().unwrap();
     let hidden = stored("hidden.exe", PAYLOAD);
     // With the size in the local header, and with it left to a data descriptor
-    for (flags, local_size) in [(0, packed.len() as u32), (8, 0)] {
+    let combined = (packed.len() + hidden.len()) as u32;
+    for (flags, local_size) in [(0, packed.len() as u32), (8, 0), (0, combined)] {
         let entry = [
             local("ok.txt", b"hello", 8, flags, local_size, 5),
             packed.clone(),
@@ -160,6 +161,16 @@ fn a_bad_record_does_not_suppress_the_listing() {
     }
 }
 
+fn raw_signing_block(contents: &[u8]) -> Vec<u8> {
+    let size = (contents.len() as u64 + 24).to_le_bytes();
+    [&size[..], contents, &size, b"APK Sig Block 42"].concat()
+}
+
+fn signing_block_of(id: u32, value: &[u8]) -> Vec<u8> {
+    let length = (value.len() as u64 + 4).to_le_bytes();
+    raw_signing_block(&[&length[..], &id.to_le_bytes(), value].concat())
+}
+
 #[test]
 fn a_split_marker_and_a_signing_block_are_not_flagged() {
     let entry = stored("ok.txt", b"hello");
@@ -167,10 +178,8 @@ fn a_split_marker_and_a_signing_block_are_not_flagged() {
     let data = zip_from(&marked, &Record::stored("ok.txt", b"hello", 4).bytes(), 1);
     assert_eq!(notes_of(&data), "");
 
-    let signing_block = |contents: &[u8]| {
-        let size = (contents.len() as u64 + 24).to_le_bytes();
-        [&size[..], contents, &size, b"APK Sig Block 42"].concat()
-    };
+    // One pair, holding what is named as a version 2 signature
+    let signing_block = |contents: &[u8]| signing_block_of(0x7109_871a, contents);
     let record = Record::stored("ok.txt", b"hello", 0).bytes();
     let padded = [entry.clone(), vec![0; 100], signing_block(b"signature")].concat();
     assert_eq!(notes_of(&zip_from(&padded, &record, 1)), "");
@@ -178,7 +187,10 @@ fn a_split_marker_and_a_signing_block_are_not_flagged() {
     // Neither an entry inside the block nor other data before it gets through
     for body in [
         [entry.clone(), signing_block(&stored("x", b"y"))].concat(),
-        [entry, b"junk".to_vec(), signing_block(b"signature")].concat(),
+        [entry.clone(), b"junk".to_vec(), signing_block(b"signature")].concat(),
+        // No signature among its pairs, and no pairs at all
+        [entry.clone(), signing_block_of(0x1234, b"data")].concat(),
+        [entry, raw_signing_block(b"not a list of pairs")].concat(),
     ] {
         let notes = notes_of(&zip_from(&body, &record, 1));
         assert!(notes.contains("no listed entry"), "{notes}");
@@ -393,4 +405,128 @@ fn a_disguised_name_is_flagged_even_if_the_entry_cannot_be_read() {
         ExtensionCheck::Mismatch,
         "{rows:?}"
     );
+}
+
+#[test]
+fn a_zip_entry_marked_as_a_link_is_still_inspected() {
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let plain = zip::write::SimpleFileOptions::default();
+    w.add_symlink("setup.exe", "MZ\0\0payload", plain).unwrap();
+    w.add_symlink("lib.so", "lib.so.1", plain).unwrap();
+    let data = w.finish().unwrap().into_inner();
+    let rows = scan_with("a.zip", &data, Limits::default());
+    assert!(!rows[1].sha256.is_empty(), "{rows:?}");
+    assert_eq!(rows[1].notes, "Marked as a symbolic link");
+    assert_eq!(rows[2].notes, "Symbolic link to lib.so.1");
+    assert_eq!(rows[2].extension_check, ExtensionCheck::Unverified);
+}
+
+#[test]
+fn records_that_share_one_entry_stop_at_the_unpacked_limit() {
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&vec![0; 100_000]).unwrap();
+    let packed = encoder.finish().unwrap();
+    let body = [local("big", b"", 8, 8, 0, 0), packed.clone()].concat();
+    let contents = vec![0; 100_000];
+    let mut record = Record::stored("big", &contents, 0);
+    record.method = 8;
+    record.packed = packed.len() as u32;
+    let data = zip_from(&body, &record.bytes().repeat(100), 100);
+    let limits = Limits {
+        max_unpacked_bytes: 250_000,
+        ..Limits::default()
+    };
+    let rows = scan_with("a.zip", &data, limits);
+    assert!(rows.len() < 10, "{}", rows.len());
+    assert!(rows[0].notes.contains("unpacked size"), "{rows:?}");
+}
+
+#[test]
+fn long_link_targets_are_shortened_and_made_plain() {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_size(0);
+    let mut b = tar::Builder::new(Vec::new());
+    let target = format!("\u{202e}{}", "a".repeat(100_000));
+    b.append_link(&mut header, "link", &target).unwrap();
+    let rows = scan_with("a.tar", &b.into_inner().unwrap(), Limits::default());
+    assert!(
+        rows[1].notes.starts_with("Link to \\u{202e}aaa"),
+        "{rows:?}"
+    );
+    assert_eq!(rows[1].notes.chars().count(), 1024);
+}
+
+#[test]
+fn zstandard_behind_a_skippable_frame_is_opened() {
+    let frame = [&b"\x50\x2a\x4d\x18"[..], &4u32.to_le_bytes(), b"meta"].concat();
+    let data = [frame, zst(b"hello")].concat();
+    for name in ["a.bin", "a.zst"] {
+        let rows = scan_with(name, &data, Limits::default());
+        assert_eq!(rows[1].sha256, HELLO_SHA, "{rows:?}");
+        assert_ne!(rows[0].extension_check, ExtensionCheck::Mismatch);
+    }
+}
+
+#[test]
+fn a_zip_followed_by_more_data_is_still_opened() {
+    let zip = zip_of(&[("in.txt", b"hello")]);
+    for (name, front, after) in [
+        ("photo.jpg", b"\xff\xd8\xff\xe0 a picture".to_vec(), 4096),
+        ("a.7z", sevenz(&[("first.txt", b"x")]), 1),
+    ] {
+        let data = [front, zip.clone(), vec![0; after]].concat();
+        let rows = scan_with(name, &data, Limits::default());
+        assert!(rows.iter().any(|r| r.sha256 == HELLO_SHA), "{rows:?}");
+    }
+}
+
+#[test]
+fn folders_that_share_data_in_a_cabinet_are_noted() {
+    let mut builder = cab::CabinetBuilder::new();
+    for name in ["a.txt", "b.txt"] {
+        builder
+            .add_folder(cab::CompressionType::MsZip)
+            .add_file(name);
+    }
+    let mut writer = builder.build(Cursor::new(Vec::new())).unwrap();
+    while let Some(mut file) = writer.next_file().unwrap() {
+        file.write_all(b"hello").unwrap();
+    }
+    let mut data = writer.finish().unwrap().into_inner();
+    // Each folder entry is eight bytes, starting with where its data is
+    data.copy_within(36..40, 44);
+    let rows = scan_with("a.cab", &data, Limits::default());
+    assert_eq!(rows[1].sha256, HELLO_SHA, "{rows:?}");
+    assert!(rows[2].notes.contains("shares data"), "{rows:?}");
+    assert!(rows[0].notes.contains("shares data"), "{rows:?}");
+}
+
+#[test]
+fn only_something_laid_out_as_a_signature_may_follow_a_cabinet() {
+    let signed = |signature: &[u8]| {
+        let mut builder = cab::CabinetBuilder::new();
+        builder.set_reserve_data(vec![0; 20]);
+        builder
+            .add_folder(cab::CompressionType::None)
+            .add_file("a.txt");
+        let mut writer = builder.build(Cursor::new(Vec::new())).unwrap();
+        while let Some(mut file) = writer.next_file().unwrap() {
+            file.write_all(b"hello").unwrap();
+        }
+        let mut data = writer.finish().unwrap().into_inner();
+        // The reserve follows the header and the four bytes giving its size
+        let at = data.len() as u32;
+        for (i, value) in [0x0010_0000, at, signature.len() as u32].iter().enumerate() {
+            data[40 + 4 * i..44 + 4 * i].copy_from_slice(&value.to_le_bytes());
+        }
+        data.extend(signature);
+        scan_with("a.cab", &data, Limits::default())
+    };
+    let real = b"\x30\x82\x00\x0b\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02\0";
+    let rows = signed(real);
+    assert!(rows[0].notes.is_empty(), "{rows:?}");
+    let rows = signed(b"7z\xbc\xaf\x27\x1c and a payload");
+    assert!(rows[0].notes.contains("no part of the cabinet"), "{rows:?}");
 }

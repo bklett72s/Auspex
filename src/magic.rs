@@ -12,6 +12,10 @@ pub const GZIP_DEFLATE: &[u8] = b"\x1f\x8b\x08";
 pub const BZIP2: &[u8] = b"BZh";
 pub const XZ: &[u8] = b"\xfd7zXZ\0";
 pub const ZSTD: &[u8] = b"\x28\xb5\x2f\xfd";
+/// Whether this starts a frame of metadata, which Zstandard and LZ4 files may hold
+pub fn is_skippable_frame(header: &[u8]) -> bool {
+    matches!(header, [first, 0x2a, 0x4d, 0x18, ..] if first & 0xf0 == 0x50)
+}
 /// The container of the old Office formats and of password-protected Office files
 pub const OLE2: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
 pub const CAB: &[u8] = b"MSCF\0\0\0\0";

@@ -3,11 +3,13 @@
 //! A ZIP is a run of entries (a local header and packed data each), then a central
 //! directory with one record per entry, then the end records.
 
-use super::{Entry, ReadSeek};
+use super::{ArchiveKind, Entry, ReadSeek};
 use crate::magic;
+use flate2::Crc;
 use flate2::bufread::DeflateDecoder;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
+use zip::CompressionMethod;
 
 const LOCAL_SIGNATURE: &[u8] = magic::ZIP;
 const RECORD_SIGNATURE: &[u8] = b"PK\x01\x02";
@@ -25,24 +27,25 @@ const END64_LEN: usize = 56;
 const LOCATOR_LEN: usize = 20;
 /// Enough for the end records and the longest comment they can carry
 const TAIL_LIMIT: u64 = 128 * 1024;
-/// The most that may trail a ZIP found part way through a file. TAR files, which often end
-/// with a ZIP, are padded with at least this much.
-const PADDING_LIMIT: usize = 1023;
 
-const ENCRYPTED_FLAG: u64 = 1;
 /// The checksum and sizes follow the entry, in a "data descriptor"
 const DESCRIPTOR_FLAG: u64 = 8;
 /// A data descriptor with or without its signature, holding 32-bit or 64-bit sizes
 const DESCRIPTOR_LENS: [u64; 4] = [12, 16, 20, 24];
-const DEFLATED: u64 = 8;
 /// A 32-bit field holding this has its real value in the ZIP64 extra field
 const SATURATED: u64 = 0xffff_ffff;
+
+const SIZES_DISAGREE: &str = "the directory and an entry disagree about its size";
 
 /// Ends the block that signed Android packages keep before the central directory
 const APK_MAGIC: &[u8] = b"APK Sig Block 42";
 const APK_BLOCK_LIMIT: u64 = 16 * 1024 * 1024;
 /// Signing tools pad with zeros to this boundary before the block
 const APK_ALIGNMENT: u64 = 4096;
+/// The IDs of the version 2, 3 and 3.1 signatures, one of which a signing block holds
+const APK_SIGNATURE_IDS: [u64; 3] = [0x7109_871a, 0xf053_68c0, 0x1b93_ad61];
+/// The ID of the pair that only pads the block
+const APK_PADDING_ID: u64 = 0x4272_6577;
 
 /// What checking the layout of a ZIP found.
 struct Layout {
@@ -62,36 +65,35 @@ struct Span {
 /// The parts of a local header that the checks need.
 struct LocalHeader {
     flags: u64,
-    method: u64,
     /// The packed size, which is only given here when there is no data descriptor
     packed: u64,
     data_start: u64,
 }
 
 /// Whether a ZIP begins part way through the file, as in a self-extracting installer.
-/// `other_archive` says that the file is also some other kind of archive.
-pub fn is_appended(data: &mut dyn ReadSeek, header: &[u8], other_archive: bool) -> bool {
+/// `other` is the kind of archive the start of the file says it is, if any.
+pub fn is_appended(data: &mut dyn ReadSeek, header: &[u8], other: Option<ArchiveKind>) -> bool {
     let check = |data: &mut dyn ReadSeek| -> io::Result<bool> {
         let length = data.seek(SeekFrom::End(0))?;
-        data.seek(SeekFrom::Start(length.saturating_sub(TAIL_LIMIT)))?;
+        let tail_start = length.saturating_sub(TAIL_LIMIT);
+        data.seek(SeekFrom::Start(tail_start))?;
         let mut tail = Vec::new();
         Read::take(&mut *data, TAIL_LIMIT).read_to_end(&mut tail)?;
-        // Signed programs keep the signature after the ZIP. Elsewhere only padding may
-        // follow, and nothing at all if the file is another archive, which might simply
-        // hold a ZIP, stored as it is, as its last file.
-        let may_follow = if header.starts_with(magic::WINDOWS_PROGRAM) {
-            tail.len()
-        } else if other_archive {
-            0
-        } else {
-            PADDING_LIMIT
-        };
+        // Another archive might simply hold a ZIP, stored as it is, as its last file. So
+        // unless the ZIP is past where that archive says it ends, nothing may follow it.
+        let container_end = other.and_then(|kind| declared_end(kind, header));
         let ends_a_zip = |at: usize| {
+            let past_container = container_end.is_some_and(|end| tail_start + at as u64 >= end);
+            // Signed programs keep the signature after the ZIP, and anything may follow
+            // one in a file that is not an archive
+            let anything_may_follow =
+                other.is_none() || past_container || header.starts_with(magic::WINDOWS_PROGRAM);
             tail.get(at..at + END_LEN).is_some_and(|end| {
                 let after = tail
                     .len()
                     .checked_sub(at + END_LEN + number(end, 20, 2) as usize);
-                end.starts_with(END_SIGNATURE) && after.is_some_and(|after| after <= may_follow)
+                end.starts_with(END_SIGNATURE)
+                    && after.is_some_and(|after| anything_may_follow || after == 0)
             })
         };
         if !(0..tail.len()).rev().any(ends_a_zip) {
@@ -102,9 +104,23 @@ pub fn is_appended(data: &mut dyn ReadSeek, header: &[u8], other_archive: bool) 
     check(data).unwrap_or(false)
 }
 
+/// Where a 7z or cabinet says that it ends.
+fn declared_end(kind: ArchiveKind, header: &[u8]) -> Option<u64> {
+    let field = |at: usize, len: usize| header.get(at..at + len).map(|b| number(b, 0, len));
+    match kind {
+        // The next header's offset is counted from the end of the 32-byte start header
+        ArchiveKind::SevenZip => Some(
+            32u64
+                .saturating_add(field(12, 8)?)
+                .saturating_add(field(20, 8)?),
+        ),
+        ArchiveKind::Cab => field(8, 4),
+        _ => None,
+    }
+}
+
 pub fn read(
     data: &mut dyn ReadSeek,
-    unpack_limit: u64,
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> Result<(), String> {
     let archive = zip::ZipArchive::new(&mut *data).map_err(|e| e.to_string())?;
@@ -112,20 +128,21 @@ pub fn read(
     let (count, duplicates) = (archive.len(), archive.has_duplicate_names());
     drop(archive);
     // Never fails: whatever is wrong with the layout, the entries are still listed
-    let mut layout = check_layout(data, start, offset, unpack_limit);
+    let mut layout = check_layout(data, start, offset);
 
     // The library hides repeated names, and records beyond the count the archive declares
     if duplicates || layout.records > count {
-        read_by_record(data, start, offset, visit)?;
+        read_by_record(data, start, offset, &mut layout.problems, visit)?;
     } else {
         let mut archive = zip::ZipArchive::new(&mut *data).map_err(|e| e.to_string())?;
         for i in 0..archive.len() {
-            if visit_entry(&mut archive, i, visit).is_break() {
+            if visit_entry(&mut archive, i, &mut layout.problems, visit).is_break() {
                 break;
             }
         }
     }
 
+    layout.problems.sort_unstable();
     layout.problems.dedup();
     if layout.problems.is_empty() {
         Ok(())
@@ -206,19 +223,9 @@ fn read_local_header(data: &mut dyn ReadSeek, start: u64) -> Option<LocalHeader>
     }
     Some(LocalHeader {
         flags: number(&fixed, 6, 2),
-        method: number(&fixed, 8, 2),
         packed,
         data_start: start.saturating_add(LOCAL_LEN as u64 + name_len + extra_len),
     })
-}
-
-/// How many of the `packed` bytes at `start` the deflate stream there really uses.
-/// `None` if it cannot be followed to its end, which reading the entry will report.
-fn deflate_length(data: &mut dyn ReadSeek, start: u64, packed: u64, limit: u64) -> Option<u64> {
-    data.seek(SeekFrom::Start(start)).ok()?;
-    let mut decoder = DeflateDecoder::new(BufReader::new(Read::take(&mut *data, packed)));
-    let unpacked = io::copy(&mut (&mut decoder).take(limit), &mut io::sink()).ok()?;
-    (unpacked < limit).then(|| decoder.total_in())
 }
 
 /// Finds where the entry of one directory record lies, noting anything odd about it.
@@ -226,7 +233,6 @@ fn entry_span(
     data: &mut dyn ReadSeek,
     record: &[u8],
     offset: u64,
-    unpack_limit: u64,
     problems: &mut Vec<String>,
 ) -> Span {
     let (start, packed) = record_location(record);
@@ -247,18 +253,11 @@ fn entry_span(
         problems.push("a folder entry holds data".into());
     }
 
+    // With a data descriptor the local header gives no size. `CheckedDeflate` sees where
+    // the data itself ends, as the entry is unpacked.
     let has_descriptor = local.flags & DESCRIPTOR_FLAG != 0;
-    let disagrees = if !has_descriptor {
-        local.packed != packed
-    } else if local.method == DEFLATED && local.flags & ENCRYPTED_FLAG == 0 {
-        // The local header gives no size, so see where the data itself ends
-        deflate_length(data, local.data_start, packed, unpack_limit)
-            .is_some_and(|length| length != packed)
-    } else {
-        false
-    };
-    if disagrees {
-        problems.push("the directory and an entry disagree about its size".into());
+    if !has_descriptor && local.packed != packed {
+        problems.push(SIZES_DISAGREE.into());
     }
 
     Span {
@@ -300,9 +299,38 @@ fn is_apk_signing_block(data: &mut dyn ReadSeek, from: u64, to: u64) -> bool {
             .filter_map(|&skip| before.get(skip as usize..))
             .any(|rest| (rest.len() < APK_ALIGNMENT as usize) && rest.iter().all(|&b| b == 0));
         let holds_an_entry = block.windows(4).any(|w| w == LOCAL_SIGNATURE);
-        Ok(sizes_agree && padded_with_zeros && !holds_an_entry)
+        Ok(sizes_agree && padded_with_zeros && !holds_an_entry && holds_signature(block))
     };
     check(data).unwrap_or(false)
+}
+
+/// Whether a signing block is a well-formed list of ID and value pairs that includes a
+/// signature. The signature itself is not verified.
+fn holds_signature(block: &[u8]) -> bool {
+    // The pairs lie between the leading size and the footer (size and magic string)
+    let Some(mut pairs) = block.get(8..block.len().saturating_sub(24)) else {
+        return false;
+    };
+    let mut signed = false;
+    while !pairs.is_empty() {
+        if pairs.len() < 12 {
+            return false;
+        }
+        // Each pair is its length, then that many bytes: the ID and the value
+        let (length, id) = (number(pairs, 0, 8), number(pairs, 8, 4));
+        let Some(end) = length.checked_add(8).filter(|_| length >= 4) else {
+            return false;
+        };
+        let Some(value) = usize::try_from(end).ok().and_then(|end| pairs.get(12..end)) else {
+            return false;
+        };
+        if id == APK_PADDING_ID && value.iter().any(|&b| b != 0) {
+            return false;
+        }
+        signed |= APK_SIGNATURE_IDS.contains(&id);
+        pairs = &pairs[12 + value.len()..];
+    }
+    signed
 }
 
 /// Looks for bytes before the central directory that no entry accounts for, and for
@@ -375,12 +403,7 @@ fn check_end_records(data: &mut dyn ReadSeek, position: u64) -> io::Result<(Opti
 
 /// Accounts for the bytes of a ZIP, to find data that listing its directory would miss:
 /// removed records, a second archive joined on, or anything added before or after.
-fn check_layout(
-    data: &mut dyn ReadSeek,
-    directory_start: u64,
-    offset: u64,
-    unpack_limit: u64,
-) -> Layout {
+fn check_layout(data: &mut dyn ReadSeek, directory_start: u64, offset: u64) -> Layout {
     let mut problems = Vec::new();
     let mut spans = Vec::new();
     let mut position = directory_start;
@@ -388,13 +411,7 @@ fn check_layout(
         match read_record(data, position) {
             Ok(Some(record)) => {
                 position += record.len() as u64;
-                spans.push(entry_span(
-                    data,
-                    &record,
-                    offset,
-                    unpack_limit,
-                    &mut problems,
-                ));
+                spans.push(entry_span(data, &record, offset, &mut problems));
             }
             Ok(None) => break,
             Err(_) => {
@@ -427,26 +444,78 @@ fn check_layout(
     Layout { records, problems }
 }
 
+/// Unpacks a deflated entry, noting whether its data goes on past the end of the deflate
+/// stream. A tool that reads a ZIP from the front would look for the next entry there.
+struct CheckedDeflate<R: Read> {
+    decoder: DeflateDecoder<BufReader<R>>,
+    checksum: Crc,
+    expected_checksum: u32,
+    packed: u64,
+    has_leftover: bool,
+}
+
+impl<R: Read> Read for CheckedDeflate<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.decoder.read(buf)?;
+        self.checksum.update(&buf[..n]);
+        if n == 0 && !buf.is_empty() {
+            self.has_leftover = self.decoder.total_in() < self.packed;
+            if self.checksum.sum() != self.expected_checksum {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid checksum",
+                ));
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// A symbolic link is unpacked like any file, since some tools write it out as one.
+fn contents_entry(data: &mut dyn Read, is_link: bool) -> Entry<'_> {
+    if is_link {
+        Entry::Link(data)
+    } else {
+        Entry::File(data)
+    }
+}
+
 fn visit_entry<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     i: usize,
+    problems: &mut Vec<String>,
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     let name = match archive.name_for_index(i) {
         Some(Ok(name)) => name.into_owned(),
         _ => format!("(unreadable name, entry {i})"),
     };
+    // Deflated entries are unpacked here rather than by the library, to check their length
+    let deflated = archive.by_index_raw(i).is_ok_and(|file| {
+        !file.is_dir() && !file.encrypted() && file.compression() == CompressionMethod::Deflated
+    });
+    if deflated && let Ok(file) = archive.by_index_raw(i) {
+        let is_link = file.is_symlink();
+        let (expected_checksum, packed) = (file.crc32(), file.compressed_size());
+        let mut contents = CheckedDeflate {
+            decoder: DeflateDecoder::new(BufReader::new(file)),
+            checksum: Crc::new(),
+            expected_checksum,
+            packed,
+            has_leftover: false,
+        };
+        let flow = visit(name, contents_entry(&mut contents, is_link));
+        if contents.has_leftover {
+            problems.push(SIZES_DISAGREE.into());
+        }
+        return flow;
+    }
     match archive.by_index(i) {
         Ok(file) if file.is_dir() => ControlFlow::Continue(()),
-        Ok(mut file) if file.is_symlink() => {
-            let mut target = String::new();
-            let _ = (&mut file).take(4096).read_to_string(&mut target);
-            visit(
-                name,
-                Entry::Unreadable(format!("Symbolic link to {target}")),
-            )
+        Ok(mut file) => {
+            let is_link = file.is_symlink();
+            visit(name, contents_entry(&mut file, is_link))
         }
-        Ok(mut file) => visit(name, Entry::File(&mut file)),
         Err(e) => visit(
             name,
             Entry::Unreadable(format!("Could not be unpacked: {e}")),
@@ -460,6 +529,7 @@ fn read_by_record(
     data: &mut dyn ReadSeek,
     directory_start: u64,
     offset: u64,
+    problems: &mut Vec<String>,
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> Result<(), String> {
     let mut position = directory_start;
@@ -475,7 +545,7 @@ fn read_by_record(
             position: 0,
         };
         let flow = match zip::ZipArchive::new(view) {
-            Ok(mut archive) => visit_entry(&mut archive, 0, visit),
+            Ok(mut archive) => visit_entry(&mut archive, 0, problems, visit),
             Err(e) => visit(
                 format!("(unreadable record {number})"),
                 Entry::Unreadable(format!("Could not be unpacked: {e}")),
