@@ -15,7 +15,7 @@ pub struct Args {
     #[arg(short, long, num_args = 1.., requires = "output")]
     pub directory: Vec<PathBuf>,
 
-    /// Folder to write the BOM to
+    /// Folder to write the Software Bill of Materials to
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 

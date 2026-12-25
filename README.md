@@ -1,7 +1,7 @@
 # Auspex
 
 ## Purpose
-Reviews files, folders and archives in a memory safe way and produces a Bill of Materials (BOM): a CSV
+Reviews files, folders and archives in a memory safe way and produces a Software Bill of Materials: a CSV
 listing every file with its size, type, extension and SHA-256 hash. Archives inside archives are opened
 too, however deeply they are nested (up to a configurable limit). Files are identified by their magic bytes,
 and those that don't match their extension are flagged, to help vet files before and after a transfer.
@@ -117,8 +117,8 @@ Run without arguments:
     cargo run --release
 
 Add files, folders or archives with the buttons, by typing a path, or by dropping them on the window.
-Choose the folder to save the BOM in, then select **Scan and save BOM**. Files are read where they are;
-nothing is copied or sent anywhere. The results can be narrowed to the files that were not fully read, or that
+Choose the folder to save the Software Bill of Materials in, then select **Scan and save Software Bill of Materials**.
+Files are read where they are; nothing is copied or sent anywhere. The results can be narrowed to the files that were not fully read, or that
 don't match their extension.
 
 ### Command line
@@ -128,12 +128,12 @@ don't match their extension.
 | Argument | Meaning |
 | --- | --- |
 | `-d`, `--directory` | Folders, files or archives to scan |
-| `-o`, `--output` | Folder to write the BOM to (created if needed) |
+| `-o`, `--output` | Folder to write the Software Bill of Materials to (created if needed) |
 | `--max-depth` | How many archives deep to look (default 32) |
 | `--max-unpacked-gb` | Stop unpacking after this many GB in total (default 50) |
 | `--max-entries` | Stop after listing this many entries from inside archives (default 1,000,000) |
 
-## The BOM
+## The Software Bill of Materials
 Each scan writes a new `bom_<date>_<time>.csv`. A file inside an archive has a path like
 `release.zip!/vendor.tar.gz!/vendor.tar!/lib/core.py`.
 
@@ -157,7 +157,7 @@ named as another, or a script renamed to `.dat`. A `match` does not show that th
 
 `type_basis` says how the type was decided: by `signature`, `signature + extension`, `content`, or `none`.
 The `notes` column explains anything that could not be fully read, such as a damaged or
-password-protected archive, so check it before treating a BOM as complete.
+password-protected archive, so check it before treating a Software Bill of Materials as complete.
 
 ## Archives
 - **Opened:** ZIP (and formats built on it, such as JAR, DOCX and APK), 7z, TAR, GZIP, BZIP2, XZ, Zstandard,

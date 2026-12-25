@@ -19,6 +19,6 @@ pub fn pick_folders() -> Vec<PathBuf> {
 
 pub fn pick_destination() -> Option<PathBuf> {
     FileDialog::new()
-        .set_title("Select where to save the BOM")
+        .set_title("Select where to save the Software Bill of Materials")
         .pick_folder()
 }

@@ -77,7 +77,8 @@ fn run_cli(sources: Vec<PathBuf>, output: PathBuf, limits: scanner::Limits) -> R
     .join()
     .map_err(|_| "The scan stopped unexpectedly".to_string())??;
 
-    let path = bom::write(&output, &rows).map_err(|e| format!("Could not write the BOM: {e}"))?;
+    let path = bom::write(&output, &rows)
+        .map_err(|e| format!("Could not write the Software Bill of Materials: {e}"))?;
     println!("Listed {} items", rows.len());
     let mismatched = rows
         .iter()
@@ -90,6 +91,6 @@ fn run_cli(sources: Vec<PathBuf>, output: PathBuf, limits: scanner::Limits) -> R
     if noted > 0 {
         println!("{noted} could not be fully read; see the notes column");
     }
-    println!("BOM saved to {}", path.display());
+    println!("Software Bill of Materials saved to {}", path.display());
     Ok(())
 }

@@ -157,7 +157,9 @@ impl App {
             Err(TryRecvError::Disconnected) => {
                 self.error = Some("The scan stopped unexpectedly".into());
             }
-            Ok(None) => self.status = Some("Scan cancelled. No BOM was saved."),
+            Ok(None) => {
+                self.status = Some("Scan cancelled. No Software Bill of Materials was saved.")
+            }
             Ok(Some(rows)) => {
                 self.rows = rows;
                 self.save();
@@ -174,7 +176,7 @@ impl App {
             }
             Err(e) => {
                 self.error = Some(format!(
-                    "The scan finished, but the BOM could not be saved: {e}"
+                    "The scan finished, but the Software Bill of Materials could not be saved: {e}"
                 ))
             }
         }
@@ -247,7 +249,7 @@ impl App {
     }
 
     fn destination_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Save the BOM in").strong());
+        ui.label(RichText::new("Save the Software Bill of Materials in").strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Browse…").clicked()
                 && let Some(folder) = self.pick(file_dialog::pick_destination)
@@ -364,12 +366,12 @@ impl eframe::App for App {
             } else {
                 ui.horizontal(|ui| {
                     let ready = !self.sources.is_empty() && !self.destination.trim().is_empty();
-                    let button = egui::Button::new(RichText::new("Scan and save BOM").strong());
+                    let button = egui::Button::new(RichText::new("Scan and save Software Bill of Materials").strong());
                     if ui.add_enabled(ready, button).clicked() {
                         self.start();
                     }
                     if !ready {
-                        ui.weak("Add something to scan and choose where to save the BOM");
+                        ui.weak("Add something to scan and choose where to save the Software Bill of Materials");
                     }
                     // The results are still here, so a failed save needs no new scan
                     if !self.rows.is_empty() && self.saved_to.is_none() && ui.button("Try saving again").clicked() {
@@ -385,7 +387,7 @@ impl eframe::App for App {
                 ui.label(status);
             }
             if let Some(path) = &self.saved_to {
-                ui.label(format!("BOM saved to {}", path.display()));
+                ui.label(format!("Software Bill of Materials saved to {}", path.display()));
             }
             if !self.rows.is_empty() {
                 ui.separator();
@@ -470,7 +472,10 @@ mod tests {
             .cancel
             .store(true, Ordering::Relaxed);
         wait(&mut app);
-        assert_eq!(app.status, Some("Scan cancelled. No BOM was saved."));
+        assert_eq!(
+            app.status,
+            Some("Scan cancelled. No Software Bill of Materials was saved.")
+        );
         assert_eq!(app.saved_to, None);
         assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
     }
