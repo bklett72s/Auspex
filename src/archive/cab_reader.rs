@@ -23,8 +23,10 @@ const RESERVE_FLAG: u16 = 4;
 const FIRST_CONTINUED: u16 = 0xfffd;
 /// Longest name or label read from a cabinet
 const NAME_LIMIT: u64 = 4096;
-/// The most that is unpacked from folders whose data another folder also uses
+/// The most that is read and unpacked, in total, for folders that reuse the data of one
+/// starting earlier
 const SHARED_DATA_ALLOWANCE: u64 = 1024 * 1024 * 1024;
+const TOO_MANY_BLOCKS: &str = "more blocks than the cabinet has room for";
 /// How an Authenticode signature (PKCS #7 signed data) names its own type
 const SIGNED_DATA_ID: &[u8] = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02";
 
@@ -184,9 +186,7 @@ fn measure_folder(
             }
             let Some(left) = blocks_left.checked_sub(1) else {
                 extent.too_many_blocks = true;
-                return Err(io::Error::other(
-                    "more blocks than the cabinet has room for",
-                ));
+                return Err(io::Error::other(TOO_MANY_BLOCKS));
             };
             *blocks_left = left;
             data.seek(SeekFrom::Start(extent.end))?;
@@ -479,25 +479,27 @@ pub fn read(
 
     let length = data.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     let mut blocks_left = length / BLOCK_HEADER_LEN;
+    let mut files_in: Vec<Vec<&CabFile>> = vec![Vec::new(); cabinet.folders.len()];
+    for file in &cabinet.files {
+        if let Some(files) = files_in.get_mut(usize::from(file.folder)) {
+            files.push(file);
+        }
+    }
     // Only folders with files are ever unpacked, so only they are measured
     let extents: Vec<Option<Extent>> = cabinet
         .folders
         .iter()
-        .enumerate()
-        .map(|(number, folder)| {
-            cabinet
-                .files
-                .iter()
-                .any(|file| usize::from(file.folder) == number)
-                .then(|| {
-                    measure_folder(
-                        data,
-                        folder,
-                        cabinet.data_reserve,
-                        &mut blocks_left,
-                        limits.cancel,
-                    )
-                })
+        .zip(&files_in)
+        .map(|(folder, files)| {
+            (!files.is_empty()).then(|| {
+                measure_folder(
+                    data,
+                    folder,
+                    cabinet.data_reserve,
+                    &mut blocks_left,
+                    limits.cancel,
+                )
+            })
         })
         .collect();
     let shares = folders_sharing_data(&extents);
@@ -505,24 +507,21 @@ pub fn read(
 
     let mut skip_left = limits.unpack;
     let mut shared_left = SHARED_DATA_ALLOWANCE;
-    for (number, (folder, extent)) in cabinet.folders.iter().zip(&extents).enumerate() {
+    let folders = cabinet.folders.iter().zip(&extents).zip(files_in);
+    for (number, ((folder, extent), files)) in folders.enumerate() {
         if limits.cancel.load(Ordering::Relaxed) {
             return finish(problems);
         }
         let Some(extent) = extent else {
             continue;
         };
-        let files: Vec<&CabFile> = cabinet
-            .files
-            .iter()
-            .filter(|file| usize::from(file.folder) == number)
-            .collect();
         let mut refusal = None;
         if extent.too_many_blocks {
-            refusal = Some("more blocks than the cabinet has room for");
+            refusal = Some(TOO_MANY_BLOCKS);
         } else if shares[number] {
             problems.push("folders share the same data".into());
-            match shared_left.checked_sub(extent.unpacked) {
+            // Both count, as a block can hold far more than it unpacks to
+            match shared_left.checked_sub(extent.unpacked + (extent.end - extent.start)) {
                 Some(left) => shared_left = left,
                 None => refusal = Some("too much data is shared between folders"),
             }

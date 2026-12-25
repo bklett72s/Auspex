@@ -255,12 +255,12 @@ fn entry_span(
         problems.push("a folder entry holds data".into());
     }
 
-    // With a data descriptor the local header gives no size. `CheckedDeflate` sees where
-    // the data itself ends, as the entry is unpacked.
     // A tool reading from the front goes by the local header, and would unpack otherwise
     if local.method != number(record, 10, 2) {
         problems.push("the directory and an entry disagree about its compression".into());
     }
+    // With a data descriptor the local header gives no size. `CheckedDeflate` sees where
+    // the data itself ends, as the entry is unpacked.
     let has_descriptor = local.flags & DESCRIPTOR_FLAG != 0;
     if !has_descriptor && local.packed != packed {
         problems.push(SIZES_DISAGREE.into());
