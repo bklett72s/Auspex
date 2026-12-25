@@ -183,7 +183,7 @@ The archive's row gets a note, and may not list everything, when:
   records (the rest is still listed)
 - a CAB uses Quantum compression, or has files that continue into another cabinet of a split set (these are
   listed but not read)
-- a CAB has folders sharing data (not unpacked), unpacked data that no file lists, files that partly share
+- a CAB has folders sharing data (unpacked only up to 1 GB of it), unpacked data that no file lists, files that partly share
   data, or bytes outside the cabinet structure (bytes laid out as an Authenticode signature, where the header
   says, are fine; the signature is not verified)
 - a file reads as more than one archive format, such as a TAR or 7z that also reads as a ZIP (each is listed)

@@ -65,6 +65,7 @@ struct Span {
 /// The parts of a local header that the checks need.
 struct LocalHeader {
     flags: u64,
+    method: u64,
     /// The packed size, which is only given here when there is no data descriptor
     packed: u64,
     data_start: u64,
@@ -79,13 +80,13 @@ pub fn is_appended(data: &mut dyn ReadSeek, header: &[u8], other: Option<Archive
         data.seek(SeekFrom::Start(tail_start))?;
         let mut tail = Vec::new();
         Read::take(&mut *data, TAIL_LIMIT).read_to_end(&mut tail)?;
-        // Another archive might simply hold a ZIP, stored as it is, as its last file. So
-        // unless the ZIP is past where that archive says it ends, nothing may follow it.
+        // Bytes may follow the ZIP unless the file is another archive, which might simply
+        // hold a ZIP, stored as it is, as its last file. Even then they may if the end
+        // record lies past where that archive says it ends, or the file is a Windows
+        // program, which keeps its signature there.
         let container_end = other.and_then(|kind| declared_end(kind, header));
         let ends_a_zip = |at: usize| {
             let past_container = container_end.is_some_and(|end| tail_start + at as u64 >= end);
-            // Signed programs keep the signature after the ZIP, and anything may follow
-            // one in a file that is not an archive
             let anything_may_follow =
                 other.is_none() || past_container || header.starts_with(magic::WINDOWS_PROGRAM);
             tail.get(at..at + END_LEN).is_some_and(|end| {
@@ -223,6 +224,7 @@ fn read_local_header(data: &mut dyn ReadSeek, start: u64) -> Option<LocalHeader>
     }
     Some(LocalHeader {
         flags: number(&fixed, 6, 2),
+        method: number(&fixed, 8, 2),
         packed,
         data_start: start.saturating_add(LOCAL_LEN as u64 + name_len + extra_len),
     })
@@ -255,6 +257,10 @@ fn entry_span(
 
     // With a data descriptor the local header gives no size. `CheckedDeflate` sees where
     // the data itself ends, as the entry is unpacked.
+    // A tool reading from the front goes by the local header, and would unpack otherwise
+    if local.method != number(record, 10, 2) {
+        problems.push("the directory and an entry disagree about its compression".into());
+    }
     let has_descriptor = local.flags & DESCRIPTOR_FLAG != 0;
     if !has_descriptor && local.packed != packed {
         problems.push(SIZES_DISAGREE.into());

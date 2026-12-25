@@ -499,8 +499,8 @@ fn folders_that_share_data_in_a_cabinet_are_noted() {
     data.copy_within(36..40, 44);
     let rows = scan_with("a.cab", &data, Limits::default());
     assert_eq!(rows[1].sha256, HELLO_SHA, "{rows:?}");
-    assert!(rows[2].notes.contains("shares data"), "{rows:?}");
-    assert!(rows[0].notes.contains("shares data"), "{rows:?}");
+    assert_eq!(rows[2].sha256, HELLO_SHA, "{rows:?}");
+    assert!(rows[0].notes.contains("share the same data"), "{rows:?}");
 }
 
 #[test]
@@ -529,4 +529,56 @@ fn only_something_laid_out_as_a_signature_may_follow_a_cabinet() {
     assert!(rows[0].notes.is_empty(), "{rows:?}");
     let rows = signed(b"7z\xbc\xaf\x27\x1c and a payload");
     assert!(rows[0].notes.contains("no part of the cabinet"), "{rows:?}");
+}
+
+#[test]
+fn headers_that_disagree_about_compression_are_noted() {
+    let body = [local("a", b"hello", 8, 0, 5, 5), b"hello".to_vec()].concat();
+    let notes = notes_of(&zip_from(
+        &body,
+        &Record::stored("a", b"hello", 0).bytes(),
+        1,
+    ));
+    assert!(notes.contains("about its compression"), "{notes}");
+}
+
+#[test]
+fn a_decoy_folder_does_not_stop_a_file_being_hashed() {
+    let mut builder = cab::CabinetBuilder::new();
+    for name in ["decoy", "real"] {
+        builder
+            .add_folder(cab::CompressionType::None)
+            .add_file(name);
+    }
+    let mut writer = builder.build(Cursor::new(Vec::new())).unwrap();
+    while let Some(mut file) = writer.next_file().unwrap() {
+        file.write_all(b"hello").unwrap();
+    }
+    let mut data = writer.finish().unwrap().into_inner();
+    // Start the first folder's only block eight bytes before the second's, covering it
+    let real = u32::from_le_bytes(data[44..48].try_into().unwrap()) as usize;
+    data.splice(real..real, [0, 0, 0, 0, 13, 0, 0, 0]);
+    let moved = (real + 8) as u32;
+    data[36..40].copy_from_slice(&(real as u32).to_le_bytes());
+    data[44..48].copy_from_slice(&moved.to_le_bytes());
+    let length = data.len() as u32;
+    data[8..12].copy_from_slice(&length.to_le_bytes());
+    let rows = scan_with("a.cab", &data, Limits::default());
+    assert_eq!(rows[2].sha256, HELLO_SHA, "{rows:?}");
+    assert!(rows[0].notes.contains("share the same data"), "{rows:?}");
+}
+
+#[test]
+fn a_link_that_is_not_a_path_keeps_its_mismatch() {
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let plain = zip::write::SimpleFileOptions::default();
+    w.add_symlink("x.pdf", "<script>alert(1)</script>", plain)
+        .unwrap();
+    let data = w.finish().unwrap().into_inner();
+    let rows = scan_with("a.zip", &data, Limits::default());
+    assert_eq!(
+        rows[1].extension_check,
+        ExtensionCheck::Mismatch,
+        "{rows:?}"
+    );
 }

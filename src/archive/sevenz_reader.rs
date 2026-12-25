@@ -255,7 +255,9 @@ fn read_directly(
 
 /// The library takes a block's files to be consecutive entries, so an empty one among them
 /// pushes the last file with data out of the block, unlisted. This moves every entry with
-/// data ahead of those without, and points each block at its files again.
+/// data ahead of those without, and points each block at its files again. The sort is
+/// stable, so files keep the order of their data. Empty entries are then listed last, and
+/// the library's other map from entries to blocks is left stale, so it must not be used.
 fn group_files_with_data(archive: &mut Archive) {
     archive.files.sort_by_key(|entry| !entry.has_stream());
     let mut first = 0;

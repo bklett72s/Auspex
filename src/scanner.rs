@@ -305,7 +305,8 @@ impl Scanner<'_> {
                 let link = is_link.then(|| link_note(&mut file));
                 self.inspect(&mut file, path, depth);
                 if let Some((note, is_target)) = link {
-                    // A target is text whatever the link is named, so that is no mismatch
+                    // A target is text whatever the link is named, so that is no mismatch.
+                    // A disguised name stays one.
                     if is_target && !disguised {
                         self.rows[index].extension_check = ExtensionCheck::Unverified;
                     }
@@ -373,7 +374,10 @@ fn link_note(file: &mut dyn ReadSeek) -> (String, bool) {
         read.is_ok()
             && rewound.is_ok()
             && start.len() as u64 <= LINK_TARGET_LIMIT
-            && !target.chars().any(char::is_control)
+            // Markup and scripts are not paths, and Windows forbids these in one
+            && !target
+                .chars()
+                .any(|c| c.is_control() || "<>\"|*?".contains(c))
     });
     match target {
         Some(target) => (format!("Symbolic link to {target}"), true),
