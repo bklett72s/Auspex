@@ -26,6 +26,12 @@ fn has_ui() -> bool {
 // Main function: scans straight away if given a target, otherwise opens the window
 fn main() -> ExitCode {
     let args = arguments_gather::Args::parse();
+    if let Some(limit) = args.probe_7z {
+        return match archive_interrogater::probe_7z(limit) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let limits = scanner::Limits {
         max_depth: args.max_depth,
         max_unpacked_bytes: args.max_unpacked_gb << 30,

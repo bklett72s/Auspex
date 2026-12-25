@@ -7,6 +7,10 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(author, version, about)]
 pub struct Args {
+    /// Used by the program on itself: try reading the 7z on standard input
+    #[arg(long, hide = true)]
+    pub probe_7z: Option<u64>,
+
     /// Folders, files or archives to scan
     #[arg(short, long, num_args = 1.., requires = "output")]
     pub directory: Vec<PathBuf>,

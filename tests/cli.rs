@@ -68,3 +68,36 @@ fn without_a_display_the_arguments_are_required() {
     assert!(!done.status.success());
     assert!(String::from_utf8_lossy(&done.stderr).contains("No display found"));
 }
+
+/// A 7z whose header claims to be far larger than any computer's memory
+fn crashing_7z() -> Vec<u8> {
+    let start = [0u64.to_le_bytes(), (1u64 << 62).to_le_bytes()].concat();
+    let start = [start, vec![0; 4]].concat();
+    let mut crc = flate2::Crc::new();
+    crc.update(&start);
+    let mut data = b"7z\xbc\xaf\x27\x1c\0\x04".to_vec();
+    data.extend(crc.sum().to_le_bytes());
+    data.extend(start);
+    data
+}
+
+#[test]
+fn a_7z_that_crashes_its_reader_does_not_end_the_scan() {
+    let input = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    fs::write(input.path().join("a.7z"), crashing_7z()).unwrap();
+    fs::write(input.path().join("b.txt"), "after").unwrap();
+
+    let done = run(&[
+        "-d".as_ref(),
+        input.path().as_ref(),
+        "-o".as_ref(),
+        output.path().as_ref(),
+    ]);
+    assert!(done.status.success(), "{done:?}");
+
+    let bom = fs::read_dir(output.path()).unwrap().next().unwrap();
+    let bom = fs::read_to_string(bom.unwrap().path()).unwrap();
+    assert!(bom.contains("7z reader crashed"), "{bom}");
+    assert!(bom.contains("b.txt"), "{bom}");
+}

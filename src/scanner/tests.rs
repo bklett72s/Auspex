@@ -526,3 +526,60 @@ fn binary_data_added_late_in_a_text_file_is_found() {
     let rows = scan_with("a.py", &tainted, Limits::default());
     assert_eq!(rows[0].extension_check, "MISMATCH");
 }
+
+#[test]
+fn a_tar_that_starts_like_a_zip_is_read_as_both() {
+    let inner = zip_of(&[("in.txt", b"x")]);
+    let data = tar_of(&[
+        ("PK\x03\x04", b"a"),
+        ("secret.exe", b"hello"),
+        ("z.zip", &inner),
+    ]);
+    let rows = scan_with("a.tar", &data, Limits::default());
+    assert!(paths(&rows).contains(&"a.tar!/secret.exe"), "{rows:?}");
+    assert!(paths(&rows).contains(&"a.tar!/in.txt"), "{rows:?}");
+    assert!(rows[0].notes.contains("both a TAR and a ZIP"), "{rows:?}");
+}
+
+#[test]
+fn data_outside_the_zip_directory_is_noted() {
+    let one = zip_of(&[("first.exe", b"hello")]);
+    let two = zip_of(&[("second.txt", b"2")]);
+    for (case, data) in [
+        ("joined", [one.clone(), two.clone()].concat()),
+        ("suffix", [one.clone(), b"extra".to_vec()].concat()),
+    ] {
+        let rows = scan_with("a.zip", &data, Limits::default());
+        assert!(
+            rows[0].notes.contains("no listed entry"),
+            "{case}: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn zip_records_beyond_the_declared_count_are_listed_and_noted() {
+    let mut data = zip_of(&[("a.txt", b"hello"), ("hidden.exe", b"2")]);
+    // Both entry counts in the end record, which closes the file
+    let end = data.len() - 22;
+    data[end + 8] = 1;
+    data[end + 10] = 1;
+    let rows = scan_with("a.zip", &data, Limits::default());
+    assert_eq!(paths(&rows), ["a.zip", "a.zip!/a.txt", "a.zip!/hidden.exe"]);
+    assert!(
+        rows[0].notes.contains("declares 1 entries but has 2"),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_name_ending_in_a_dot_or_space_is_a_mismatch() {
+    let data = zip_of(&[("a.exe.", b"x"), ("script.pdf ", b"x")]);
+    let rows = scan_with("a.zip", &data, Limits::default());
+    assert_eq!(rows[1].extension, ".exe");
+    assert_eq!(rows[2].extension, ".pdf");
+    assert!(
+        rows[1..].iter().all(|r| r.extension_check == "MISMATCH"),
+        "{rows:?}"
+    );
+}

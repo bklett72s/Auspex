@@ -103,6 +103,8 @@ A file is a `MISMATCH` when:
 - it has a common extension (PDF, Office, image, archive, program and so on) without that format's magic bytes
 - it is a Windows, Linux or macOS program under a name that isn't a program's
 - it has a text or source extension, such as `.txt`, `.py`, `.ps1` or `.rs`, but has a zero byte anywhere in it
+  (UTF-16 text excepted)
+- its name ends in a dot or space
 
 Readable text under a text extension is a `match`. Other disguises are not caught, such as one script language
 named as another, or a script renamed to `.dat`. A `match` does not show that the file is safe.
@@ -115,7 +117,15 @@ password-protected archive, so check it before treating a BOM as complete.
 - **Opened:** ZIP (and formats built on it, such as JAR, DOCX and APK), 7z, TAR, GZIP, BZIP2, XZ, Zstandard,
   OLE2 (DOC, XLS, PPT, MSG, MSI)
 - **Noted but not opened:** RAR, CAB, ISO, LZ4, RPM, AR/DEB, and password-protected archives
-- **Not detected:** archives embedded in another file, such as self-extracting installers
+- **Not detected:** archives embedded in another file, such as self-extracting installers, including a ZIP with
+  other data put in front of it
+
+The archive's row gets a note, and may not list everything, when:
+- a ZIP has bytes belonging to no listed entry (as in joined ZIPs, removed directory records or appended data)
+- a ZIP declares the wrong number of entries (the extra records are still listed)
+- a file reads as both a TAR and a ZIP (it is listed both ways)
+- a 7z crashes the 7z library; a second copy of the program reads each 7z first, so the scan carries on, but
+  7z files are decompressed twice
 
 In the older Office formats (DOC, XLS, PPT):
 - password protection is not detected

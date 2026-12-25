@@ -93,9 +93,28 @@ impl Signature {
 fn is_program(header: &[u8]) -> bool {
     // "MZ" alone could be the start of a sentence, so Windows programs must also be binary
     (header.starts_with(b"MZ") && header.contains(&0))
-        || [&b"\x7fELF"[..], b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"]
-            .iter()
-            .any(|magic| header.starts_with(magic))
+        || is_universal_macos_program(header)
+        || [
+            &b"\x7fELF"[..],
+            // macOS, in either byte order
+            b"\xcf\xfa\xed\xfe",
+            b"\xce\xfa\xed\xfe",
+            b"\xfe\xed\xfa\xcf",
+            b"\xfe\xed\xfa\xce",
+        ]
+        .iter()
+        .any(|magic| header.starts_with(magic))
+}
+
+/// A macOS program for several processors. It shares `CAFEBABE` with Java classes: the next
+/// number is a small count of processors here, and a class version of 45 or more there.
+fn is_universal_macos_program(header: &[u8]) -> bool {
+    let count = header
+        .get(4..8)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_be_bytes);
+    (header.starts_with(b"\xca\xfe\xba\xbe") || header.starts_with(b"\xca\xfe\xba\xbf"))
+        && count.is_some_and(|n| n < 45)
 }
 
 fn is_program_extension(extension: &str) -> bool {
@@ -183,9 +202,27 @@ pub fn is_binary_as_text(header: &[u8], extension: &str, has_zero: bool) -> bool
     has_zero && is_text_extension(extension) && !is_utf16(header)
 }
 
-/// UTF-16 text is full of zero bytes, and starts with a byte order mark
+/// UTF-16 text is full of zero bytes, and starts with a byte order mark. The mark is easy to
+/// forge, so what follows must also decode to characters that text would hold.
 fn is_utf16(header: &[u8]) -> bool {
-    header.starts_with(b"\xff\xfe") || header.starts_with(b"\xfe\xff")
+    let decode: fn([u8; 2]) -> u16 = if header.starts_with(b"\xff\xfe") {
+        u16::from_le_bytes
+    } else if header.starts_with(b"\xfe\xff") {
+        u16::from_be_bytes
+    } else {
+        return false;
+    };
+    let (pairs, _) = header[2..].as_chunks::<2>();
+    let mut characters = char::decode_utf16(pairs.iter().map(|&pair| decode(pair))).peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            Ok(c) if !c.is_control() || matches!(c, '\t' | '\n' | '\r' | '\x0c' | '\x1a') => {}
+            // The end of the header can cut a character in half
+            Err(_) if characters.peek().is_none() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Whether the bytes bear out the extension. Many signatures match ordinary text, so the
@@ -194,6 +231,10 @@ fn check_extension(header: &[u8], extension: &str, signature_agrees: bool) -> &'
     // An empty file, or a name without an extension, leaves nothing to check
     if header.is_empty() || extension.is_empty() {
         return UNVERIFIED;
+    }
+    // A universal macOS program starts like a Java class
+    if extension == "class" && is_program(header) {
+        return MISMATCH;
     }
     if let Some(magics) = required_magic(extension) {
         return if magics.iter().any(|magic| header.starts_with(magic)) {
@@ -359,6 +400,12 @@ mod tests {
             (b"<?xml version=\"1.0\"?><svg/>", "docbook", UNVERIFIED),
             (b"\xff\xfeh\0i\0", "txt", MATCH),
             (b"MZ is a postcode area", "txt", MATCH),
+            (b"\xff\xfeMZ\x90\0\x03\0\0\0", "txt", MISMATCH),
+            (b"\xca\xfe\xba\xbe\0\0\0\x02\0\0", "dylib", MATCH),
+            (b"\xca\xfe\xba\xbe\0\0\0\x02\0\0", "dat", MISMATCH),
+            (b"\xca\xfe\xba\xbe\0\0\0\x02\0\0", "class", MISMATCH),
+            (b"\xca\xfe\xba\xbe\0\0\0\x34\0\0", "class", MATCH),
+            (b"\xfe\xed\xfa\xcf\0\0\0", "pdf", MISMATCH),
         ] {
             assert_eq!(
                 check(header, ext).extension_check,

@@ -4,6 +4,7 @@ use lzma_rust2::XzReader;
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
+use std::process::{Command, Stdio};
 
 /// Refuse XZ streams that ask for more decoder memory than this (in KiB).
 const XZ_MEMORY_LIMIT_KB: u32 = 1024 * 1024;
@@ -54,7 +55,10 @@ pub fn detect(header: &[u8]) -> Option<ArchiveKind> {
     use ArchiveKind::*;
     let starts = |magic: &[u8]| header.starts_with(magic);
 
-    if starts(b"PK\x03\x04") || starts(b"PK\x05\x06") || starts(b"PK\x07\x08PK\x03\x04") {
+    // TAR comes first: a member's name, at the very start of the file, can imitate any magic
+    if is_tar(header) {
+        Some(Tar)
+    } else if is_zip(header) {
         Some(Zip)
     } else if starts(b"7z\xbc\xaf\x27\x1c") {
         Some(SevenZip)
@@ -83,11 +87,16 @@ pub fn detect(header: &[u8]) -> Option<ArchiveKind> {
         Some(Unsupported("AR/DEB"))
     } else if header.get(32769..32774) == Some(b"CD001") {
         Some(Unsupported("ISO"))
-    } else if is_tar(header) {
-        Some(Tar)
     } else {
         None
     }
+}
+
+/// ZIPs are read from their end, so a file can be a ZIP and another format at once.
+pub fn is_zip(header: &[u8]) -> bool {
+    [&b"PK\x03\x04"[..], b"PK\x05\x06", b"PK\x07\x08PK\x03\x04"]
+        .iter()
+        .any(|magic| header.starts_with(magic))
 }
 
 /// Checks the header checksum, which also catches old tar files that have no magic number.
@@ -119,6 +128,7 @@ pub fn for_each_entry(
     kind: ArchiveKind,
     data: &mut dyn ReadSeek,
     archive_name: &str,
+    unpack_limit: u64,
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> Result<(), String> {
     data.rewind().map_err(|e| e.to_string())?;
@@ -129,7 +139,13 @@ pub fn for_each_entry(
 
     match kind {
         ArchiveKind::Zip => read_zip(data, visit),
-        ArchiveKind::SevenZip => read_7z(data, visit),
+        ArchiveKind::SevenZip => {
+            // The tests run inside the test program, which cannot act as the helper
+            if !cfg!(test) {
+                try_7z_in_child(data, unpack_limit)?;
+            }
+            read_7z(data, visit)
+        }
         ArchiveKind::Tar => read_tar(data, visit),
         ArchiveKind::Gzip => single(&mut MultiGzDecoder::new(data)),
         ArchiveKind::Bzip2 => single(&mut MultiBzDecoder::new(data)),
@@ -144,18 +160,161 @@ fn read_zip(
     data: &mut dyn ReadSeek,
     visit: &mut dyn FnMut(String, Entry) -> ControlFlow<()>,
 ) -> Result<(), String> {
-    let mut archive = zip::ZipArchive::new(&mut *data).map_err(|e| e.to_string())?;
-    if archive.has_duplicate_names() {
-        let (start, offset) = (archive.central_directory_start(), archive.offset());
-        drop(archive);
-        return read_zip_by_record(data, start, offset, visit);
-    }
-    for i in 0..archive.len() {
-        if visit_zip_entry(&mut archive, i, visit).is_break() {
-            break;
+    let archive = zip::ZipArchive::new(&mut *data).map_err(|e| e.to_string())?;
+    let (start, offset) = (archive.central_directory_start(), archive.offset());
+    let (count, duplicates) = (archive.len(), archive.has_duplicate_names());
+    drop(archive);
+    let layout = check_zip_layout(data, start, offset).map_err(|e| e.to_string())?;
+
+    // The library hides repeated names, and records beyond the count the archive declares
+    if duplicates || layout.records != count {
+        read_zip_by_record(data, start, offset, visit)?;
+    } else {
+        let mut archive = zip::ZipArchive::new(&mut *data).map_err(|e| e.to_string())?;
+        for i in 0..archive.len() {
+            if visit_zip_entry(&mut archive, i, visit).is_break() {
+                break;
+            }
         }
     }
-    Ok(())
+
+    let mut problems = Vec::new();
+    if let Some(declared) = layout.declared
+        && declared != layout.records as u64
+    {
+        problems.push(format!(
+            "the archive declares {declared} entries but has {}",
+            layout.records
+        ));
+    }
+    if layout.unlisted > 0 {
+        problems.push(format!(
+            "{} bytes belong to no listed entry and may hide files",
+            layout.unlisted
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+struct ZipLayout {
+    /// Records actually present in the central directory
+    records: usize,
+    /// How many the end of the archive says there are
+    declared: Option<u64>,
+    /// Bytes that are neither a listed entry nor part of the ZIP's own structure
+    unlisted: u64,
+}
+
+fn le(bytes: &[u8], at: usize, len: usize) -> u64 {
+    bytes[at..at + len]
+        .iter()
+        .rev()
+        .fold(0, |value, b| value << 8 | u64::from(*b))
+}
+
+/// Where a record's entry starts and how long its packed data is, allowing for ZIP64, which
+/// moves values too large for the record into an extra field.
+fn record_location(record: &[u8]) -> (u64, u64) {
+    const TOO_LARGE: u64 = 0xffff_ffff;
+    let (mut packed, unpacked, mut start) =
+        (le(record, 20, 4), le(record, 24, 4), le(record, 42, 4));
+    let mut extra = 46 + le(record, 28, 2) as usize;
+    let end = extra + le(record, 30, 2) as usize;
+    while extra + 4 <= end {
+        let (id, len) = (le(record, extra, 2), le(record, extra + 2, 2) as usize);
+        if id == 1 && extra + 4 + len <= end {
+            let mut at = extra + 4;
+            let mut next = || {
+                let value = (at + 8 <= extra + 4 + len).then(|| le(record, at, 8));
+                at += 8;
+                value
+            };
+            if unpacked == TOO_LARGE {
+                next();
+            }
+            if packed == TOO_LARGE {
+                packed = next().unwrap_or(packed);
+            }
+            if start == TOO_LARGE {
+                start = next().unwrap_or(start);
+            }
+        }
+        extra += 4 + len;
+    }
+    (start, packed)
+}
+
+/// Accounts for every byte of a ZIP, to find data that listing its directory would miss:
+/// removed records, a second archive joined on, or anything added before or after.
+fn check_zip_layout(
+    data: &mut dyn ReadSeek,
+    directory_start: u64,
+    offset: u64,
+) -> io::Result<ZipLayout> {
+    // (start, end, whether a data descriptor follows)
+    let mut entries = Vec::new();
+    let mut position = directory_start;
+    while let Some(record) = read_directory_record(data, position)? {
+        position += record.len() as u64;
+        let (start, packed) = record_location(&record);
+        let start = start.saturating_add(offset);
+        let mut local = [0; 30];
+        data.seek(SeekFrom::Start(start))?;
+        if data.read_exact(&mut local).is_ok() && local[..4] == *b"PK\x03\x04" {
+            let end = start
+                .saturating_add(30 + le(&local, 26, 2) + le(&local, 28, 2))
+                .saturating_add(packed);
+            entries.push((start, end, local[6] & 8 != 0));
+        } else {
+            entries.push((start, start, false));
+        }
+    }
+    let records = entries.len();
+    entries.sort_unstable();
+
+    let mut unlisted = 0;
+    let (mut covered, mut descriptor) = (0, false);
+    let directory = (directory_start, directory_start, false);
+    for (start, end, has_descriptor) in entries.into_iter().chain([directory]) {
+        let gap = start.saturating_sub(covered);
+        // A data descriptor is the checksum and sizes written after an entry
+        if !(descriptor && matches!(gap, 12 | 16 | 20 | 24)) {
+            unlisted += gap;
+        }
+        covered = covered.max(end);
+        descriptor = has_descriptor;
+    }
+
+    // Only the end records may follow the directory
+    let length = data.seek(SeekFrom::End(0))?;
+    let mut tail = Vec::new();
+    data.seek(SeekFrom::Start(position))?;
+    Read::take(&mut *data, 128 * 1024).read_to_end(&mut tail)?;
+    let mut at = 0;
+    let mut declared = None;
+    if tail.get(at..at + 4) == Some(b"PK\x06\x06") && tail.len() >= at + 40 {
+        declared = Some(le(&tail, at + 32, 8));
+        at = at.saturating_add(12 + le(&tail, at + 4, 8).min(tail.len() as u64) as usize);
+    }
+    if tail.get(at..at + 4) == Some(b"PK\x06\x07") {
+        at += 20;
+    }
+    if tail.get(at..at + 4) == Some(b"PK\x05\x06") && tail.len() >= at + 22 {
+        // ZIP64 archives keep the real count in their own end record
+        declared = declared.or_else(|| Some(le(&tail, at + 10, 2)));
+        at += 22 + le(&tail, at + 20, 2) as usize;
+    }
+    unlisted += length.saturating_sub(position + at as u64);
+
+    Ok(ZipLayout {
+        records,
+        declared,
+        unlisted,
+    })
 }
 
 fn visit_zip_entry<R: Read + Seek>(
@@ -288,6 +447,51 @@ impl Seek for OneEntryZip<'_> {
         self.position = position.ok_or_else(|| io::Error::other("seek out of range"))?;
         Ok(self.position)
     }
+}
+
+/// The 7z library sizes buffers from numbers in the file, so a crafted one can end the
+/// whole program. A second copy of the program reads the archive first, and only it is lost.
+fn try_7z_in_child(data: &mut dyn ReadSeek, unpack_limit: u64) -> Result<(), String> {
+    let run = |data: &mut dyn ReadSeek| -> io::Result<bool> {
+        let mut copy = tempfile::tempfile()?;
+        io::copy(data, &mut copy)?;
+        copy.rewind()?;
+        data.rewind()?;
+        Ok(Command::new(std::env::current_exe()?)
+            .arg(format!("--probe-7z={unpack_limit}"))
+            .stdin(copy)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success())
+    };
+    match run(data) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("the 7z reader crashed on it, so it was not opened".into()),
+        Err(e) => Err(format!("could not be checked before opening: {e}")),
+    }
+}
+
+/// The helper's side of `try_7z_in_child`: reads the 7z on standard input and discards it.
+/// Damage is ignored here, because the real read reports it.
+pub fn probe_7z(unpack_limit: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    let input = std::os::fd::AsFd::as_fd(&io::stdin()).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let input = std::os::windows::io::AsHandle::as_handle(&io::stdin()).try_clone_to_owned()?;
+    let mut left = unpack_limit;
+    let _ = read_7z(&mut std::fs::File::from(input), &mut |_, entry| {
+        if let Entry::File(stream) = entry {
+            let read = io::copy(&mut stream.take(left), &mut io::sink()).unwrap_or(0);
+            left -= read.min(left);
+        }
+        if left == 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    Ok(())
 }
 
 fn read_7z(

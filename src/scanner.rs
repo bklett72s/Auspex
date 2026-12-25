@@ -8,6 +8,7 @@ use crate::folder_walk;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::SpooledTempFile;
@@ -126,6 +127,8 @@ impl Scanner<'_> {
             Err(e) => return self.add_unreadable(path, depth, format!("Could not be read: {e}")),
         };
         let extension = extension_of(&path);
+        // Windows drops these, so `a.exe.` can become `a.exe` when copied
+        let disguised_name = path.ends_with(['.', ' ']);
         let mut found = determine(&contents.header, &extension, self.signatures);
         let archive = archives::detect(&contents.header);
         // Some archives have no usable entry in the signature file
@@ -139,7 +142,7 @@ impl Scanner<'_> {
             };
         }
 
-        if is_binary_as_text(&contents.header, &extension, contents.has_zero) {
+        if disguised_name || is_binary_as_text(&contents.header, &extension, contents.has_zero) {
             found.extension_check = MISMATCH;
         }
 
@@ -155,10 +158,12 @@ impl Scanner<'_> {
             archive_depth: depth,
             notes: String::new(),
         });
+        let also_zip =
+            archive == Some(archives::ArchiveKind::Tar) && archives::is_zip(&contents.header);
         drop(contents.header);
 
         let Some(kind) = archive else { return };
-        let result = if depth >= self.limits.max_depth {
+        let mut result = if depth >= self.limits.max_depth {
             Err(format!(
                 "nested more than {} archives deep",
                 self.limits.max_depth
@@ -166,6 +171,13 @@ impl Scanner<'_> {
         } else {
             self.open_archive(kind, data, &path, depth + 1)
         };
+        if also_zip && depth < self.limits.max_depth {
+            // List both readings, since which one a recipient gets depends on their tool
+            let zip = self.open_archive(archives::ArchiveKind::Zip, data, &path, depth + 1);
+            let mut reasons = vec!["it reads as both a TAR and a ZIP, so both are listed".into()];
+            reasons.extend([result, zip].into_iter().filter_map(Result::err));
+            result = Err(reasons.join("; "));
+        }
         if let Err(reason) = result {
             self.rows[index].notes = format!("Contents not fully listed: {reason}");
         }
@@ -179,7 +191,8 @@ impl Scanner<'_> {
         depth: usize,
     ) -> Result<(), String> {
         let mut stopped = None;
-        let listed = archives::for_each_entry(kind, data, path, &mut |name, entry| {
+        let unpack_limit = self.limits.max_unpacked_bytes.saturating_sub(self.unpacked);
+        let mut visit = |name: String, entry: Entry| {
             if self.entries >= self.limits.max_entries {
                 stopped = Some("the limit on total archive entries was reached".to_string());
                 return ControlFlow::Break(());
@@ -206,7 +219,12 @@ impl Scanner<'_> {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
-        });
+        };
+        // A bug in an archive library must not lose the rest of the scan
+        let listed = panic::catch_unwind(AssertUnwindSafe(|| {
+            archives::for_each_entry(kind, data, path, unpack_limit, &mut visit)
+        }))
+        .unwrap_or_else(|_| Err("the archive reader crashed".into()));
         match stopped {
             Some(reason) => Err(reason),
             None => listed,
@@ -243,6 +261,7 @@ impl Scanner<'_> {
 
 fn extension_of(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let name = name.trim_end_matches(['.', ' ']);
     Path::new(name)
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
