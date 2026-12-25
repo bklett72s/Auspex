@@ -72,6 +72,8 @@ struct LocalHeader {
     /// The packed size, which is only given here when there is no data descriptor
     packed: u64,
     data_start: u64,
+    name: Vec<u8>,
+    extra: Vec<u8>,
 }
 
 /// Whether a ZIP begins part way through the file, as in a self-extracting installer.
@@ -165,21 +167,19 @@ fn number(bytes: &[u8], at: usize, len: usize) -> u64 {
 
 /// The data of the ZIP64 extra field, if `extra` holds one.
 fn zip64_field(extra: &[u8]) -> Option<&[u8]> {
-    extra_field(extra, 1)
+    extra_fields(extra)
+        .find(|&(id, _)| id == 1)
+        .map(|(_, field)| field)
 }
 
-/// The data of the extra field numbered `wanted`, if `extra` holds one.
-fn extra_field(extra: &[u8], wanted: u64) -> Option<&[u8]> {
-    let mut at = 0;
-    while at + 4 <= extra.len() {
-        let (id, len) = (number(extra, at, 2), number(extra, at + 2, 2) as usize);
-        let field = extra.get(at + 4..at + 4 + len)?;
-        if id == wanted {
-            return Some(field);
-        }
-        at += 4 + len;
-    }
-    None
+/// The number and data of each extra field in `extra`.
+fn extra_fields(mut extra: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    std::iter::from_fn(move || {
+        let (header, rest) = extra.split_at_checked(4)?;
+        let (field, rest) = rest.split_at_checked(number(header, 2, 2) as usize)?;
+        extra = rest;
+        Some((number(header, 0, 2), field))
+    })
 }
 
 /// Where a record's entry starts and how long its packed data is.
@@ -220,11 +220,12 @@ fn read_local_header(data: &mut dyn ReadSeek, start: u64) -> Option<LocalHeader>
         return None;
     }
     let (name_len, extra_len) = (number(&fixed, 26, 2), number(&fixed, 28, 2));
+    let mut name = vec![0; name_len as usize];
+    data.read_exact(&mut name).ok()?;
+    let mut extra = vec![0; extra_len as usize];
+    data.read_exact(&mut extra).ok()?;
     let mut packed = number(&fixed, 18, 4);
     if packed == SATURATED {
-        let mut extra = vec![0; extra_len as usize];
-        data.seek(SeekFrom::Current(name_len as i64)).ok()?;
-        data.read_exact(&mut extra).ok()?;
         // A local ZIP64 field always holds the unpacked size, then the packed size
         if let Some(value) = zip64_field(&extra).and_then(|field| field.get(8..16)) {
             packed = number(value, 0, 8);
@@ -235,15 +236,22 @@ fn read_local_header(data: &mut dyn ReadSeek, start: u64) -> Option<LocalHeader>
         method: number(&fixed, 8, 2),
         packed,
         data_start: start.saturating_add(LOCAL_LEN as u64 + name_len + extra_len),
+        name,
+        extra,
     })
 }
 
-/// Whether an Info-ZIP Unicode Path field renames the entry. These are there to spell out
-/// names that the older encoding cannot, so one that changes a plain name is odd.
-fn has_other_name(name: &[u8], extra: &[u8]) -> bool {
-    let Some(field) = extra_field(extra, UNICODE_PATH_ID) else {
-        return false;
-    };
+/// Whether an Info-ZIP Unicode Path field gives the entry a suspicious second name. These
+/// fields are there to spell out names that the older encoding cannot, so one is odd if it
+/// puts one ASCII name in place of another, or changes a name that needed no spelling out.
+/// Tools differ on which of several fields wins, so all are checked.
+fn has_odd_second_name(name: &[u8], extra: &[u8]) -> bool {
+    extra_fields(extra)
+        .filter(|&(id, _)| id == UNICODE_PATH_ID)
+        .any(|(_, field)| is_odd_rename(name, field))
+}
+
+fn is_odd_rename(name: &[u8], field: &[u8]) -> bool {
     // A version, then the checksum of the name that it replaces
     let (Some(header), Some(other)) = (field.get(..5), field.get(5..)) else {
         return false;
@@ -280,11 +288,19 @@ fn entry_span(
     if is_folder && packed > 2 {
         problems.push(FOLDER_HOLDS_DATA.into());
     }
-    if has_other_name(&record[RECORD_LEN..name_end], &record[name_end..]) {
+
+    let name = &record[RECORD_LEN..name_end];
+    // The comment follows the extra field
+    let extra_end = name_end + number(record, 30, 2) as usize;
+    if has_odd_second_name(name, &record[name_end..extra_end])
+        || has_odd_second_name(&local.name, &local.extra)
+    {
         problems.push("an entry has a second name, which some tools use instead".into());
     }
-
     // A tool reading from the front goes by the local header, and would unpack otherwise
+    if local.name != name {
+        problems.push("the directory and an entry disagree about its name".into());
+    }
     if local.method != number(record, 10, 2) {
         problems.push("the directory and an entry disagree about its compression".into());
     }

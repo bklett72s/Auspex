@@ -67,9 +67,12 @@ pub fn write(folder: &Path, rows: &[Row]) -> io::Result<PathBuf> {
 fn without_formulas(text: &str) -> String {
     let mut safe = String::with_capacity(text.len());
     for (at, c) in text.char_indices() {
-        let rest = text[at + c.len_utf8()..]
-            .trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
-        if c == ';' && rest.starts_with(['=', '+', '-', '@']) {
+        // Looked at only after a `;`, so that long runs of spaces are passed over once
+        let starts_formula = c == ';'
+            && text[at + 1..]
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .starts_with(['=', '+', '-', '@']);
+        if starts_formula {
             safe.push_str("\\u{3b}");
         } else {
             safe.push(c);

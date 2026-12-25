@@ -60,7 +60,7 @@ impl ArchiveKind {
 pub struct ReadLimits<'a> {
     /// Bytes that may still be unpacked
     pub unpack: u64,
-    /// Set by a reader to the bytes it unpacked only to get past them
+    /// Readers add to this the bytes they unpack only to get past them
     pub passed_over: &'a Cell<u64>,
     pub cancel: &'a AtomicBool,
 }
@@ -187,7 +187,7 @@ fn is_tar(header: &[u8]) -> bool {
     stored == Some(actual)
 }
 
-/// Calls `visit` with the name and contents of everything in the archive except folders.
+/// Calls `visit` with the name and contents of everything in the archive except empty folders.
 /// `visit` can return `Break` to stop early. An `Err` means the listing is incomplete.
 pub fn for_each_entry(
     kind: ArchiveKind,
@@ -250,9 +250,11 @@ fn read_tar(
         let kind = entry.header().entry_type();
         let is_file = kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse();
         // Some tools read no data for folders and links, and take what follows for more
-        // entries. A global header's data is not read that way by any.
+        // entries. The data of a global header, or of the folder lists in a GNU incremental
+        // backup, is read as data.
         let odd_data = entry.size() > 0
             && !kind.is_pax_global_extensions()
+            && kind.as_byte() != b'D'
             && (!is_file || name.ends_with('/'));
         if odd_data {
             problems.push("a folder, link or special entry holds data".into());
@@ -287,6 +289,11 @@ fn read_tar(
 /// For a file that pax headers mark as sparse, its real name if they give one. The `tar`
 /// library does not expand these.
 fn pax_sparse_name<R: Read>(entry: &mut tar::Entry<R>) -> Option<Option<String>> {
+    // For these the library would read the entry's own data into memory, whatever its size
+    let kind = entry.header().entry_type();
+    if kind.is_pax_global_extensions() || kind.is_pax_local_extensions() {
+        return None;
+    }
     let mut found = None;
     for extension in entry.pax_extensions().ok()??.flatten() {
         if extension.key_bytes().starts_with(b"GNU.sparse.") {

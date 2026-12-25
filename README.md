@@ -187,7 +187,7 @@ The archive's row gets a note, and may not list everything, when:
 - a CAB has folders sharing data (unpacked only up to 1 GB per cabinet, counting compressed bytes too), unpacked
   data that no file lists, files that partly share data, or bytes outside the cabinet structure (bytes laid out as
   an Authenticode signature, where the header says, are fine; the signature is not verified)
-- a ZIP has a folder entry holding data (it is listed, as are names ending `\`), or an entry with a second name in an
+- a ZIP has a folder entry holding data (including a name ending `\`; the entry is listed), an entry whose local header gives another name, or one with a second name in an
   extra field
 - a TAR has a folder, link or special entry, or a name ending `/`, that holds data (the data is listed too), or a pax
   sparse file (listed as stored, not as it extracts)

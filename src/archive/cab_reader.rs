@@ -308,15 +308,17 @@ impl FolderStream<'_> {
             .skip_left
             .checked_sub(gap)
             .ok_or_else(|| io::Error::other("too much unlisted data to pass over"))?;
-        self.passed_over
-            .set(self.passed_over.get().saturating_add(gap));
         let mut left = gap;
         while left > 0 {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(io::Error::other("scan cancelled"));
             }
             let step = left.min(64 * 1024);
-            if io::copy(&mut (&mut *self.stream).take(step), &mut io::sink())? < step {
+            let passed = io::copy(&mut (&mut *self.stream).take(step), &mut io::sink())?;
+            // What the cabinet claims is there may not be, so only what was is counted
+            self.passed_over
+                .set(self.passed_over.get().saturating_add(passed));
+            if passed < step {
                 break;
             }
             left -= step;

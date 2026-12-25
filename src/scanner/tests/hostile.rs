@@ -678,7 +678,9 @@ fn data_passed_over_in_cabinets_counts_toward_the_unpacked_limit() {
         cab::CompressionType::MsZip,
         &[("pad.x", &padding), ("a.txt", b"hello")],
     );
-    // Keep only the second file's entry, so that the first one's data must be passed over
+    // Keep only the second file's entry, so that the first one's data must be passed over.
+    // Byte 16 gives where the file entries start, and byte 28 how many there are. The names
+    // are the same length, so one entry fits over the other.
     let first = usize::from(cabinet[16]);
     let length = 16 + "a.txt\0".len();
     cabinet.copy_within(first + length..first + 2 * length, first);
@@ -695,4 +697,91 @@ fn data_passed_over_in_cabinets_counts_toward_the_unpacked_limit() {
         listed[1].notes.contains("too much unlisted data"),
         "{rows:?}"
     );
+}
+
+#[test]
+fn an_old_style_pax_header_holding_data_is_listed() {
+    let hidden = tar_of(&[("hidden.exe", PAYLOAD)]);
+    let mut header = tar::Header::new_old();
+    header.set_entry_type(tar::EntryType::XHeader);
+    header.set_size(hidden.len() as u64);
+    let mut b = tar::Builder::new(Vec::new());
+    b.append_data(&mut header, "x", &hidden[..]).unwrap();
+    let rows = scan_with("a.tar", &b.into_inner().unwrap(), Limits::default());
+    assert!(
+        rows.iter().any(|r| r.path.ends_with("!/hidden.exe")),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn the_folder_lists_of_an_incremental_backup_are_not_flagged() {
+    let data = tar_entry(tar::EntryType::new(b'D'), "d/", b"Yfile\0\0");
+    let rows = scan_with("a.tar", &data, Limits::default());
+    assert!(rows[0].notes.is_empty(), "{rows:?}");
+}
+
+/// A Unicode Path extra field that renames `name` to `other`.
+fn unicode_path(name: &str, other: &str) -> Vec<u8> {
+    let mut checksum = flate2::Crc::new();
+    checksum.update(name.as_bytes());
+    let value = [&[1][..], &checksum.sum().to_le_bytes(), other.as_bytes()].concat();
+    [
+        &0x7075u16.to_le_bytes()[..],
+        &(value.len() as u16).to_le_bytes(),
+        &value,
+    ]
+    .concat()
+}
+
+#[test]
+fn a_second_zip_name_is_noted_wherever_it_is() {
+    let plain = stored("a.txt", b"x");
+    // After a field that changes nothing
+    let extra = [
+        unicode_path("a.txt", "a.txt"),
+        unicode_path("a.txt", "a.exe"),
+    ]
+    .concat();
+    let mut record = Record::stored("a.txt", b"x", 0);
+    record.extra = &extra;
+    let notes = notes_of(&zip_from(&plain, &record.bytes(), 1));
+    assert!(notes.contains("second name"), "{notes}");
+
+    // In the local header only
+    let extra = unicode_path("a.txt", "a.exe");
+    let mut local = plain[..35].to_vec();
+    local[28] = extra.len() as u8;
+    let body = [&local[..], &extra, b"x"].concat();
+    let record = Record::stored("a.txt", b"x", 0);
+    let notes = notes_of(&zip_from(&body, &record.bytes(), 1));
+    assert!(notes.contains("second name"), "{notes}");
+}
+
+#[test]
+fn headers_that_disagree_about_a_name_are_noted() {
+    let body = stored("a.exe", b"x");
+    let record = Record::stored("a.txt", b"x", 0);
+    let notes = notes_of(&zip_from(&body, &record.bytes(), 1));
+    assert!(notes.contains("disagree about its name"), "{notes}");
+}
+
+#[test]
+fn data_a_cabinet_only_claims_to_have_is_not_counted() {
+    let mut cabinet = cab_of(cab::CompressionType::None, &[("a.txt", b"hello")]);
+    // The file is said to start far beyond the end of the folder's data
+    let first = usize::from(cabinet[16]);
+    cabinet[first + 4..first + 8].copy_from_slice(&9_000_000u32.to_le_bytes());
+    let data = zip_of(&[
+        ("1.cab", &cabinet),
+        ("2.cab", &cabinet),
+        ("z.txt", b"hello"),
+    ]);
+    let limits = Limits {
+        max_unpacked_bytes: 10_000_000,
+        ..Limits::default()
+    };
+    let rows = scan_with("a.zip", &data, limits);
+    let last = rows.last().unwrap();
+    assert_eq!(last.sha256, HELLO_SHA, "{rows:?}");
 }
