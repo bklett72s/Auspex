@@ -7,12 +7,49 @@ too, however deeply they are nested (up to a configurable limit). Files are iden
 and those that don't match their extension are flagged, to help vet files before and after a transfer.
 
 ## Install
-Ready-made Windows and Linux programs are on the
-[releases page](https://github.com/bklett72s/auspex/releases). To build it yourself, you need Rust 1.88 or later
-([rustup.rs](https://rustup.rs)) and Python 3.10 or later. Python only reads the signature file during the
-build; the built program does not need it.
+There are two ways to install. Most people should download the program.
 
-### Ubuntu/WSL
+| | [Download](#download-the-program) | [Build from source](#build-from-source) |
+| --- | --- | --- |
+| For | Using Auspex | Changing it, or using code not yet released |
+| Needs | Nothing to install on Windows; two packages on Linux for the window | Rust, Python, Git |
+| Makefile | Not used | Used on Ubuntu/WSL only |
+
+### Download the program
+No Rust, Python, Git or `make` needed. Get the file for your system from the
+[releases page](https://github.com/bklett72s/auspex/releases).
+
+#### Linux
+For x86_64 with glibc 2.35 or later (Ubuntu 22.04 or later).
+
+1. Unpack the download and go into its folder.
+
+       tar -xzf auspex-v*-linux-x86_64.tar.gz
+       cd auspex-v*-linux-x86_64
+
+2. Install the packages the window needs (skip for command line use).
+
+       sudo apt install libxkbcommon-x11-0 zenity
+
+3. Copy the program to `~/.local/bin`.
+
+       install -D -m 755 auspex ~/.local/bin/auspex
+
+4. Open a new terminal, then run it.
+
+       auspex
+
+#### Windows
+For 64-bit Windows.
+
+1. Right-click the downloaded zip and choose **Extract All**.
+2. Open the extracted folder and run `auspex.exe`.
+
+### Build from source
+You need Rust 1.88 or later ([rustup.rs](https://rustup.rs)) and Python 3.10 or later. Python only reads the
+signature file during the build; the built program does not need it.
+
+#### Ubuntu/WSL, with the Makefile
 1. Install Rust from [rustup.rs](https://rustup.rs), then open a new terminal.
 2. Download the project.
 
@@ -33,7 +70,7 @@ If the command is not found, open a new terminal. `make` on its own lists the ot
 `make check` and `make uninstall`.
 `make check` also lints and type-checks the Python script if `ruff` and `mypy` are installed.
 
-### Windows (PowerShell)
+#### Windows (PowerShell), without the Makefile
 1. Install [Python](https://www.python.org/downloads/windows/), [Git](https://git-scm.com/download/win) and
    Rust, including the Visual Studio C++ build tools that the Rust installer offers.
 2. Download and build.
@@ -52,18 +89,14 @@ The build tries `python3`, `python`, then `py`. To pick a particular Python, set
 
 The program includes the Visual C++ runtime (set in `.cargo/config.toml`, which setting `RUSTFLAGS` overrides).
 
-### Deploy to another computer
-Copy the built program; it needs no other files from this project, and neither Rust nor Python. The other
-computer needs the same operating system and processor type, and on Linux the same or a newer release, plus
+### Copy a built program to another computer
+Copy the program; it needs no other files from this project, and neither Rust nor Python. The other computer
+needs the same operating system and processor type, and on Linux the same or a newer release, plus
 `libxkbcommon-x11-0` and `zenity` if the window will be used.
 
-The downloads from the releases page are:
-- **Windows:** 64-bit; needs nothing else
-- **Linux:** x86_64, built on Ubuntu 22.04; needs glibc 2.35 or later, plus the two packages above for the window
-
 ## Use
-The commands below build the program first if needed. With a built copy, replace `cargo run --release --` with
-the path to the program.
+The commands below are for a source checkout, and build the program first if needed. With a downloaded or
+installed copy, replace `cargo run --release --` with the program, such as `auspex`.
 
 ### Window
 Run without arguments:
